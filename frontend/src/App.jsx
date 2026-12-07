@@ -11,18 +11,23 @@ import {
 import {
   clearAllSubmissions,
   fetchHealth,
-  fetchPresets,
   fetchSubmissions,
   resolveApiUrl,
   sendRemediationEmail,
   streamOnboarding,
 } from './api'
+import { DEFAULT_PRESET, SAMPLE_SCENARIOS } from './data/presets'
 import PolicyView from './components/PolicyView'
 import SubmissionForm from './components/SubmissionForm'
 import PipelineStepper, { getActiveChecklistItem } from './components/PipelineStepper'
 import ResultView from './components/ResultView'
 import AuditDashboard from './components/AuditDashboard'
 import PdfPreviewDrawer from './components/PdfPreviewDrawer'
+
+const AUDIT_CACHE_KEY = 'vendorcheck_cached_audits'
+const WAKE_RETRY_INTERVAL_MS = 3000
+const WAKE_MAX_DURATION_MS = 60000
+const WAKE_REQUEST_TIMEOUT_MS = 10000
 
 const EMPTY_FORM = {
   legal_entity_name: '',
@@ -53,6 +58,83 @@ const INITIAL_STAGES = {
   4: { state: 'idle', data: null },
 }
 
+function buildPresetAttachments(preset) {
+  const nextAttachments = { ...EMPTY_ATTACHMENTS }
+  for (const slot of ['tax_document', 'bank_document', 'compliance_document']) {
+    const meta = preset?.files_meta?.[slot]
+    if (meta) {
+      nextAttachments[slot] = {
+        type: 'preset',
+        filename: meta.filename,
+        previewUrl: resolveApiUrl(meta.url),
+        file: null,
+      }
+    }
+  }
+  return nextAttachments
+}
+
+function readCachedAudits() {
+  try {
+    const raw = window.localStorage.getItem(AUDIT_CACHE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+function writeCachedAudits(audits) {
+  try {
+    window.localStorage.setItem(AUDIT_CACHE_KEY, JSON.stringify(audits || []))
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
+function computeKpis(audits) {
+  const list = Array.isArray(audits) ? audits : []
+  let approved = 0
+  let pending = 0
+  let rejected = 0
+  for (const item of list) {
+    if (item?.decision === 'APPROVED') approved += 1
+    else if (item?.decision === 'PENDING') pending += 1
+    else if (item?.decision === 'REJECTED') rejected += 1
+  }
+  return {
+    total: list.length,
+    approved,
+    pending,
+    rejected,
+  }
+}
+
+function filterAuditsLocally(audits, status, query) {
+  const list = Array.isArray(audits) ? audits : []
+  const st = (status || 'ALL').toUpperCase()
+  const q = (query || '').trim().toLowerCase()
+
+  return list.filter((item) => {
+    if (st !== 'ALL' && item?.decision !== st) return false
+    if (!q) return true
+    const form = item?.form_data || {}
+    const haystack = [
+      item?.submission_id,
+      form.legal_entity_name,
+      form.dba_trade_name,
+      form.tax_id,
+      form.secondary_tax_id,
+      form.country_code,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    return haystack.includes(q)
+  })
+}
+
 function getTabFromHash() {
   const hash = (window.location.hash || '').replace(/^#\/?/, '').toLowerCase()
   if (hash === 'dashboard') return 'dashboard'
@@ -60,16 +142,46 @@ function getTabFromHash() {
   return 'home'
 }
 
+function sleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve()
+      return
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+  })
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState(getTabFromHash)
   const [health, setHealth] = useState(null)
   const [previewDoc, setPreviewDoc] = useState(null)
 
-  // Presets & Form state
-  const [presets, setPresets] = useState([])
-  const [activePresetId, setActivePresetId] = useState(null)
-  const [form, setForm] = useState(EMPTY_FORM)
-  const [attachments, setAttachments] = useState(EMPTY_ATTACHMENTS)
+  // Hardcoded sample scenarios — immediately available on every page load/refresh
+  const presets = SAMPLE_SCENARIOS
+  const [activePresetId, setActivePresetId] = useState(DEFAULT_PRESET.id)
+  const [form, setForm] = useState(() => ({
+    ...EMPTY_FORM,
+    ...DEFAULT_PRESET.form_data,
+  }))
+  const [attachments, setAttachments] = useState(() =>
+    buildPresetAttachments(DEFAULT_PRESET)
+  )
+
+  // Backend wake-up & audit sync state
+  const [isBackendReady, setIsBackendReady] = useState(false)
+  const [isInitialSyncing, setIsInitialSyncing] = useState(true)
+  const [showWakingBanner, setShowWakingBanner] = useState(false)
 
   // Live Pipeline execution state
   const [isRunning, setIsRunning] = useState(false)
@@ -84,6 +196,30 @@ export default function App() {
   const resultsRef = useRef(null)
   const verificationResultRef = useRef(null)
   const lastScrolledResultIdRef = useRef(null)
+
+  // Audit Dashboard state — hydrated immediately from localStorage
+  const [initialCachedAudits] = useState(readCachedAudits)
+  const [submissions, setSubmissions] = useState(initialCachedAudits)
+  const [kpis, setKpis] = useState(() => computeKpis(initialCachedAudits))
+  const [statusFilter, setStatusFilter] = useState('ALL')
+  const [searchQuery, setSearchQuery] = useState('')
+  const [loadingDashboard, setLoadingDashboard] = useState(false)
+
+  const statusFilterRef = useRef(statusFilter)
+  const searchQueryRef = useRef(searchQuery)
+  const isBackendReadyRef = useRef(isBackendReady)
+
+  useEffect(() => {
+    statusFilterRef.current = statusFilter
+  }, [statusFilter])
+
+  useEffect(() => {
+    searchQueryRef.current = searchQuery
+  }, [searchQuery])
+
+  useEffect(() => {
+    isBackendReadyRef.current = isBackendReady
+  }, [isBackendReady])
 
   const clearPipelineTimers = useCallback(() => {
     if (elapsedTimerRef.current) {
@@ -118,81 +254,118 @@ export default function App() {
     return () => window.cancelAnimationFrame(rafId)
   }, [currentResult?.submission_id])
 
-  // Audit Dashboard state
-  const [submissions, setSubmissions] = useState([])
-  const [kpis, setKpis] = useState({ total: 0, approved: 0, pending: 0, rejected: 0 })
-  const [statusFilter, setStatusFilter] = useState('ALL')
-  const [searchQuery, setSearchQuery] = useState('')
-  const [loadingDashboard, setLoadingDashboard] = useState(false)
-
   const loadPresetIntoForm = useCallback((preset) => {
     setActivePresetId(preset.id)
     setForm({ ...EMPTY_FORM, ...preset.form_data })
-    const nextAttachments = { ...EMPTY_ATTACHMENTS }
-    for (const slot of ['tax_document', 'bank_document', 'compliance_document']) {
-      const meta = preset.files_meta?.[slot]
-      if (meta) {
-        nextAttachments[slot] = {
-          type: 'preset',
-          filename: meta.filename,
-          previewUrl: resolveApiUrl(meta.url),
-          file: null,
-        }
-      }
-    }
-    setAttachments(nextAttachments)
+    setAttachments(buildPresetAttachments(preset))
     setErrorMsg(null)
   }, [])
 
   const refreshDashboard = useCallback(
     async (statusOverride, queryOverride) => {
+      const st = statusOverride !== undefined ? statusOverride : statusFilterRef.current
+      const q = queryOverride !== undefined ? queryOverride : searchQueryRef.current
+      const isUnfiltered = (st === 'ALL' || !st) && !(q || '').trim()
+
       setLoadingDashboard(true)
       try {
-        const st = statusOverride !== undefined ? statusOverride : statusFilter
-        const q = queryOverride !== undefined ? queryOverride : searchQuery
-        const data = await fetchSubmissions(st, q)
-        setSubmissions(data.submissions || [])
-        setKpis(data.kpis || { total: 0, approved: 0, pending: 0, rejected: 0 })
+        const data = await fetchSubmissions(st, q, { timeoutMs: WAKE_REQUEST_TIMEOUT_MS })
+        const fetchedItems = data.submissions || []
+        const fetchedKpis = data.kpis || computeKpis(fetchedItems)
+        setSubmissions(fetchedItems)
+        setKpis(fetchedKpis)
+        if (isUnfiltered) {
+          writeCachedAudits(fetchedItems)
+        }
+        setIsBackendReady(true)
+        setIsInitialSyncing(false)
+        setShowWakingBanner(false)
       } catch (err) {
         console.error(err)
+        // Preserve cached logs if the backend is waking up or momentarily unreachable
+        const cached = readCachedAudits()
+        if (cached.length > 0) {
+          setSubmissions(filterAuditsLocally(cached, st, q))
+          setKpis(computeKpis(cached))
+        }
       } finally {
         setLoadingDashboard(false)
       }
     },
-    [statusFilter, searchQuery]
+    []
   )
 
-  // Initial load: health, presets, and audit dashboard
+  // Automatic retry polling loop on mount (every 3s for up to 60s while Render wakes up)
   useEffect(() => {
-    let mounted = true
-    ;(async () => {
-      try {
-        const [h, pData] = await Promise.all([fetchHealth(), fetchPresets()])
-        if (!mounted) return
-        setHealth(h)
-        const loadedPresets = pData.presets || []
-        setPresets(loadedPresets)
-        const happyPath =
-          loadedPresets.find((p) => p.id === 'scenario_1') || loadedPresets[0]
-        if (happyPath) {
-          loadPresetIntoForm(happyPath)
-        }
-      } catch (err) {
-        if (mounted) {
-          setErrorMsg(
-            'Unable to connect to Vendorcheck backend API on port 8000. Ensure FastAPI is running.'
-          )
-        }
-      }
-    })()
-    return () => {
-      mounted = false
-    }
-  }, [loadPresetIntoForm])
+    let active = true
+    const controller = new AbortController()
+    const startedAt = Date.now()
 
-  useEffect(() => {
-    refreshDashboard()
-  }, [refreshDashboard])
+    const syncWithRetry = async () => {
+      while (active) {
+        try {
+          const [submissionsResult, healthResult] = await Promise.allSettled([
+            fetchSubmissions('ALL', '', {
+              timeoutMs: WAKE_REQUEST_TIMEOUT_MS,
+              signal: controller.signal,
+            }),
+            fetchHealth({
+              timeoutMs: WAKE_REQUEST_TIMEOUT_MS,
+              signal: controller.signal,
+            }),
+          ])
+
+          if (!active) return
+
+          if (healthResult.status === 'fulfilled' && healthResult.value) {
+            setHealth(healthResult.value)
+          }
+
+          if (submissionsResult.status === 'fulfilled' && submissionsResult.value) {
+            const allItems = submissionsResult.value.submissions || []
+            const serverKpis = submissionsResult.value.kpis || computeKpis(allItems)
+            writeCachedAudits(allItems)
+            setSubmissions(
+              filterAuditsLocally(allItems, statusFilterRef.current, searchQueryRef.current)
+            )
+            setKpis(serverKpis)
+            setIsBackendReady(true)
+            setIsInitialSyncing(false)
+            setShowWakingBanner(false)
+
+            // Ensure health is loaded if it didn't resolve in the same cycle
+            if (healthResult.status !== 'fulfilled') {
+              fetchHealth({ timeoutMs: WAKE_REQUEST_TIMEOUT_MS })
+                .then((h) => {
+                  if (active) setHealth(h)
+                })
+                .catch(() => {})
+            }
+            return
+          }
+        } catch {
+          // Handled by retry loop below
+        }
+
+        if (!active) return
+        const elapsed = Date.now() - startedAt
+        if (elapsed >= WAKE_MAX_DURATION_MS) {
+          setIsInitialSyncing(false)
+          return
+        }
+
+        const waitMs = Math.min(WAKE_RETRY_INTERVAL_MS, WAKE_MAX_DURATION_MS - elapsed)
+        await sleep(waitMs, controller.signal)
+      }
+    }
+
+    syncWithRetry()
+
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [])
 
   useEffect(() => {
     const onHashChange = () => {
@@ -284,6 +457,10 @@ export default function App() {
     setCurrentResult(null)
     setElapsedSeconds(0)
 
+    if (!isBackendReadyRef.current) {
+      setShowWakingBanner(true)
+    }
+
     // Immediately scroll smoothly to the live verification checklist / results panel
     if (window.innerWidth >= 1024) {
       window.scrollTo({ top: 0, behavior: 'smooth' })
@@ -338,27 +515,30 @@ export default function App() {
       )
     }, 2000)
 
-    const fd = new FormData()
-    Object.entries(form).forEach(([k, v]) => {
-      if (v !== null && v !== undefined) {
-        fd.append(k, String(v))
-      }
-    })
+    const buildFormData = () => {
+      const fd = new FormData()
+      Object.entries(form).forEach(([k, v]) => {
+        if (v !== null && v !== undefined) {
+          fd.append(k, String(v))
+        }
+      })
 
-    const presetFieldMap = {
-      tax_document: 'tax_preset_file',
-      bank_document: 'bank_preset_file',
-      compliance_document: 'compliance_preset_file',
-    }
-
-    for (const slot of ['tax_document', 'bank_document', 'compliance_document']) {
-      const att = attachments[slot]
-      if (!att) continue
-      if (att.type === 'upload' && att.file) {
-        fd.append(slot, att.file, att.filename)
-      } else if (att.type === 'preset' && att.filename) {
-        fd.append(presetFieldMap[slot], att.filename)
+      const presetFieldMap = {
+        tax_document: 'tax_preset_file',
+        bank_document: 'bank_preset_file',
+        compliance_document: 'compliance_preset_file',
       }
+
+      for (const slot of ['tax_document', 'bank_document', 'compliance_document']) {
+        const att = attachments[slot]
+        if (!att) continue
+        if (att.type === 'upload' && att.file) {
+          fd.append(slot, att.file, att.filename)
+        } else if (att.type === 'preset' && att.filename) {
+          fd.append(presetFieldMap[slot], att.filename)
+        }
+      }
+      return fd
     }
 
     const STAGE_STATUS_LABELS = {
@@ -368,42 +548,69 @@ export default function App() {
       4: 'Stage 4 of 4 · Decision & Remediation — Routing final approval & drafting vendor notices...',
     }
 
-    try {
-      const finalRes = await streamOnboarding(fd, (ev) => {
-        if (!receivedBackendEventRef.current) {
-          receivedBackendEventRef.current = true
-          if (stageAdvanceTimerRef.current) {
-            clearTimeout(stageAdvanceTimerRef.current)
-            stageAdvanceTimerRef.current = null
-          }
+    const handleStreamEvent = (ev) => {
+      if (!receivedBackendEventRef.current) {
+        receivedBackendEventRef.current = true
+        setIsBackendReady(true)
+        setShowWakingBanner(false)
+        if (stageAdvanceTimerRef.current) {
+          clearTimeout(stageAdvanceTimerRef.current)
+          stageAdvanceTimerRef.current = null
         }
+      }
 
-        if (ev.event === 'stage_start') {
-          setStageStates((prev) => ({
-            ...prev,
-            [ev.stage_number]: { state: 'running', data: null },
-          }))
-          if (STAGE_STATUS_LABELS[ev.stage_number]) {
-            setLiveStatusText(STAGE_STATUS_LABELS[ev.stage_number])
-          }
-        } else if (ev.event === 'stage_complete') {
-          setStageStates((prev) => ({
-            ...prev,
-            [ev.stage.stage_number]: { state: 'done', data: ev.stage },
-          }))
-        } else if (ev.event === 'complete') {
-          if (ev.result?.stages?.length) {
-            const finalStages = { ...INITIAL_STAGES }
-            for (const st of ev.result.stages) {
-              finalStages[st.stage_number] = { state: 'done', data: st }
-            }
-            setStageStates(finalStages)
-          }
-          setCurrentResult(ev.result)
+      if (ev.event === 'stage_start') {
+        setStageStates((prev) => ({
+          ...prev,
+          [ev.stage_number]: { state: 'running', data: null },
+        }))
+        if (STAGE_STATUS_LABELS[ev.stage_number]) {
+          setLiveStatusText(STAGE_STATUS_LABELS[ev.stage_number])
         }
-      })
+      } else if (ev.event === 'stage_complete') {
+        setStageStates((prev) => ({
+          ...prev,
+          [ev.stage.stage_number]: { state: 'done', data: ev.stage },
+        }))
+      } else if (ev.event === 'complete') {
+        if (ev.result?.stages?.length) {
+          const finalStages = { ...INITIAL_STAGES }
+          for (const st of ev.result.stages) {
+            finalStages[st.stage_number] = { state: 'done', data: st }
+          }
+          setStageStates(finalStages)
+        }
+        setCurrentResult(ev.result)
+      }
+    }
+
+    try {
+      const attemptStartedAt = Date.now()
+      let finalRes = null
+
+      while (true) {
+        try {
+          finalRes = await streamOnboarding(buildFormData(), handleStreamEvent)
+          break
+        } catch (err) {
+          const isColdStartError =
+            !receivedBackendEventRef.current &&
+            (!err?.status || err.status >= 502)
+          const elapsed = Date.now() - attemptStartedAt
+          if (isColdStartError && elapsed < WAKE_MAX_DURATION_MS) {
+            setShowWakingBanner(true)
+            await sleep(
+              Math.min(WAKE_RETRY_INTERVAL_MS, WAKE_MAX_DURATION_MS - elapsed)
+            )
+            continue
+          }
+          throw err
+        }
+      }
 
       if (finalRes) {
+        setIsBackendReady(true)
+        setShowWakingBanner(false)
         if (finalRes.stages?.length) {
           const finalStages = { ...INITIAL_STAGES }
           for (const st of finalRes.stages) {
@@ -412,6 +619,15 @@ export default function App() {
           setStageStates(finalStages)
         }
         setCurrentResult(finalRes)
+
+        // Optimistically update cache so immediate refresh never loses this run
+        const existing = readCachedAudits().filter(
+          (item) => item?.submission_id !== finalRes.submission_id
+        )
+        const updatedCache = [finalRes, ...existing]
+        writeCachedAudits(updatedCache)
+        setKpis(computeKpis(updatedCache))
+
         refreshDashboard()
       }
     } catch (err) {
@@ -419,6 +635,7 @@ export default function App() {
       setStageStates(INITIAL_STAGES)
     } finally {
       clearPipelineTimers()
+      setShowWakingBanner(false)
       setIsRunning(false)
     }
   }
@@ -435,8 +652,13 @@ export default function App() {
 
   const handleClearAll = async () => {
     await clearAllSubmissions()
+    writeCachedAudits([])
+    setSubmissions([])
+    setKpis({ total: 0, approved: 0, pending: 0, rejected: 0 })
     refreshDashboard()
   }
+
+  const showSyncingBadge = isInitialSyncing && kpis.total === 0
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
@@ -491,7 +713,7 @@ export default function App() {
                   <LayoutDashboard className="w-[18px] h-[18px] text-indigo-600 shrink-0" />
                   Audit Dashboard
                   <span className="ml-0.5 rounded-full bg-indigo-100 px-2 py-0.5 text-xs font-bold text-indigo-700">
-                    {kpis.total}
+                    {showSyncingBadge ? 'Syncing...' : kpis.total}
                   </span>
                 </button>
                 <button
@@ -515,6 +737,13 @@ export default function App() {
 
       {/* Main Content */}
       <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 sm:px-6 lg:px-8 py-7">
+        {showWakingBanner && (
+          <div className="mb-5 flex items-center gap-2.5 rounded-xl border border-indigo-200/80 bg-indigo-50/70 px-4 py-2.5 text-xs font-medium text-indigo-900">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0" />
+            <span>Waking verification server (~30s)...</span>
+          </div>
+        )}
+
         {errorMsg && (
           <div className="mb-6 flex items-center gap-2.5 rounded-xl bg-rose-50 px-4 py-3 text-xs font-medium text-rose-800">
             <AlertCircle className="h-4 w-4 text-rose-600 shrink-0" />
@@ -696,6 +925,7 @@ export default function App() {
             onSendEmail={handleSendEmail}
             onPreviewDoc={setPreviewDoc}
             loading={loadingDashboard}
+            isInitialSyncing={isInitialSyncing}
           />
         ) : (
           <PolicyView health={health} />

@@ -12,6 +12,7 @@ import {
   ChevronRight,
   X,
   Clock,
+  Loader2,
 } from 'lucide-react'
 import PipelineStepper from './PipelineStepper'
 import ResultView from './ResultView'
@@ -47,6 +48,7 @@ export default function AuditDashboard({
   onSendEmail,
   onPreviewDoc,
   loading,
+  isInitialSyncing = false,
 }) {
   const [selectedRun, setSelectedRun] = useState(null)
 
@@ -172,16 +174,28 @@ export default function AuditDashboard({
         </div>
 
         {submissions.length === 0 ? (
-          <div className="px-6 py-16 text-center">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-400 mb-3">
-              <Layers className="h-6 w-6" />
+          isInitialSyncing ? (
+            <div className="px-6 py-16 text-center">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600 mb-3">
+                <Loader2 className="h-6 w-6 animate-spin" />
+              </div>
+              <h3 className="text-sm font-bold text-slate-900">Syncing Audit History...</h3>
+              <p className="mt-1 text-xs text-slate-500 max-w-md mx-auto">
+                Connecting to the verification server to load persisted audit logs.
+              </p>
             </div>
-            <h3 className="text-sm font-bold text-slate-900">No Audit Records Found</h3>
-            <p className="mt-1 text-xs text-slate-500 max-w-md mx-auto">
-              Run any vendor onboarding scenario from the Home tab to persist full
-              compliance telemetry and inspect historical runs here.
-            </p>
-          </div>
+          ) : (
+            <div className="px-6 py-16 text-center">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-400 mb-3">
+                <Layers className="h-6 w-6" />
+              </div>
+              <h3 className="text-sm font-bold text-slate-900">No Audit Records Found</h3>
+              <p className="mt-1 text-xs text-slate-500 max-w-md mx-auto">
+                Run any vendor onboarding scenario from the Home tab to persist full
+                compliance telemetry and inspect historical runs here.
+              </p>
+            </div>
+          )
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">

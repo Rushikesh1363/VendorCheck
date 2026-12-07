@@ -8,32 +8,75 @@ export function resolveApiUrl(path) {
   return `${API_BASE}${path.startsWith('/') ? '' : '/'}${path}`
 }
 
-export async function fetchHealth() {
-  const res = await fetch(`${API_BASE}/api/health`)
+async function fetchWithTimeout(url, options = {}, timeoutMs = 0) {
+  const { signal: externalSignal, ...restOptions } = options
+  if (!timeoutMs && !externalSignal) {
+    return fetch(url, restOptions)
+  }
+
+  const controller = new AbortController()
+  let timerId = null
+  const onExternalAbort = () => controller.abort()
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort()
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
+
+  if (timeoutMs > 0) {
+    timerId = setTimeout(() => controller.abort(), timeoutMs)
+  }
+
+  try {
+    return await fetch(url, { ...restOptions, signal: controller.signal })
+  } finally {
+    if (timerId) clearTimeout(timerId)
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort)
+    }
+  }
+}
+
+export async function fetchHealth({ timeoutMs = 10000, signal } = {}) {
+  const res = await fetchWithTimeout(`${API_BASE}/api/health`, { signal }, timeoutMs)
   if (!res.ok) throw new Error('Health check failed')
   return res.json()
 }
 
-export async function fetchPresets() {
-  const res = await fetch(`${API_BASE}/api/presets`)
+export async function fetchPresets({ timeoutMs = 10000, signal } = {}) {
+  const res = await fetchWithTimeout(`${API_BASE}/api/presets`, { signal }, timeoutMs)
   if (!res.ok) throw new Error('Failed to load scenario presets')
   return res.json()
 }
 
-export async function fetchSubmissions(status = '', q = '') {
+export async function fetchSubmissions(
+  status = '',
+  q = '',
+  { timeoutMs = 12000, signal } = {}
+) {
   const params = new URLSearchParams()
   if (status && status !== 'ALL') params.set('status', status)
   if (q && q.trim()) params.set('q', q.trim())
   const qs = params.toString() ? `?${params.toString()}` : ''
-  const res = await fetch(`${API_BASE}/api/submissions${qs}`)
-  if (!res.ok) throw new Error('Failed to load audit submissions')
+  const res = await fetchWithTimeout(
+    `${API_BASE}/api/submissions${qs}`,
+    { signal },
+    timeoutMs
+  )
+  if (!res.ok) throw new Error(`Failed to load audit submissions (${res.status})`)
   return res.json()
 }
 
 export async function sendRemediationEmail(submissionId) {
-  const res = await fetch(`${API_BASE}/api/submissions/${encodeURIComponent(submissionId)}/send-email`, {
-    method: 'POST',
-  })
+  const res = await fetch(
+    `${API_BASE}/api/submissions/${encodeURIComponent(submissionId)}/send-email`,
+    {
+      method: 'POST',
+    }
+  )
   if (!res.ok) throw new Error('Failed to dispatch remediation email')
   return res.json()
 }
@@ -56,7 +99,9 @@ export async function streamOnboarding(formData, onEvent) {
 
   if (!response.ok) {
     const errText = await response.text()
-    throw new Error(errText || `Pipeline request failed (${response.status})`)
+    const err = new Error(errText || `Pipeline request failed (${response.status})`)
+    err.status = response.status
+    throw err
   }
 
   if (!response.body) {
