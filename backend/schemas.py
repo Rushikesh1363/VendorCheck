@@ -6,8 +6,20 @@ from pydantic import BaseModel, Field
 
 # --- Gemini Strict Response Schemas (flat, strictly typed, no untyped dicts/unions) ---
 
+SlotStatusLiteral = Literal[
+    "CORRECT_DOC", "WRONG_DOC", "BLANK_DOC", "CROPPED_OR_SMUDGED"
+]
+
+NameMatchLiteral = Literal[
+    "EXACT_OR_SUFFIX_MATCH",
+    "BENIGN_TYPO_OR_VARIANT",
+    "DBA_ALIAS_MATCH",
+    "DIFFERENT_ENTITY",
+]
+
 
 class DocumentClassificationResult(BaseModel):
+    slot_status: SlotStatusLiteral = "CORRECT_DOC"
     document_type: Literal[
         "TAX_REGISTRATION", "BANK_PROOF", "COMPLIANCE_CERT", "WRONG_DOCUMENT"
     ]
@@ -15,8 +27,7 @@ class DocumentClassificationResult(BaseModel):
     confidence: float = 0.95
     detected_title: Optional[str] = None
     summary: str = ""
-    scan_quality_issue: bool = False
-    scan_issue_details: Optional[str] = None
+    readability_issue_note: Optional[str] = None
 
 
 class TaxDocExtraction(BaseModel):
@@ -46,7 +57,7 @@ class ComplianceDocExtraction(BaseModel):
 
 
 class ExtractionResult(BaseModel):
-    """Unified, strictly-typed Gemini response_schema for packet classification + extraction."""
+    """Unified, strictly-typed Gemini response_schema for doc check, extraction & semantic name resolution."""
 
     tax_classification: Optional[DocumentClassificationResult] = None
     bank_classification: Optional[DocumentClassificationResult] = None
@@ -54,6 +65,9 @@ class ExtractionResult(BaseModel):
     tax_doc: Optional[TaxDocExtraction] = None
     bank_doc: Optional[BankDocExtraction] = None
     compliance_doc: Optional[ComplianceDocExtraction] = None
+    legal_entity_name_match: Optional[NameMatchLiteral] = None
+    bank_beneficiary_name_match: Optional[NameMatchLiteral] = None
+    name_match_reasoning: Optional[str] = None
 
 
 class ForeignTaxPolicyResult(BaseModel):
@@ -88,6 +102,7 @@ class UploadedDocInfo(BaseModel):
     filename: str
     readable: bool
     page_count: int = 0
+    slot_status: SlotStatusLiteral = "CORRECT_DOC"
     classification: Literal[
         "TAX_REGISTRATION", "BANK_PROOF", "COMPLIANCE_CERT", "WRONG_DOCUMENT", "MISSING"
     ]
@@ -98,12 +113,16 @@ class UploadedDocInfo(BaseModel):
     is_digital: bool = True
     scan_quality_issue: bool = False
     scan_issue_details: Optional[str] = None
+    readability_issue_note: Optional[str] = None
 
 
 class ExtractedBundle(BaseModel):
     tax_doc: Optional[TaxDocExtraction] = None
     bank_doc: Optional[BankDocExtraction] = None
     compliance_doc: Optional[ComplianceDocExtraction] = None
+    legal_entity_name_match: Optional[NameMatchLiteral] = None
+    bank_beneficiary_name_match: Optional[NameMatchLiteral] = None
+    name_match_reasoning: Optional[str] = None
     engine_used: str = "pdfplumber+gemini"
     route: Optional[str] = None
     fallback_reason: Optional[str] = None

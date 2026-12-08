@@ -103,8 +103,11 @@ def execute_pipeline_events(
         if packet_result is not None and cls_by_slot.get(slot) is not None:
             cls_res = cls_by_slot[slot]
             assert cls_res is not None
+            slot_status = cls_res.slot_status
+            is_cropped_or_smudged = slot_status == "CROPPED_OR_SMUDGED"
+            is_blank = slot_status == "BLANK_DOC"
             # In Route B multimodal, Gemini can read scanned/photo PDFs even if pdfplumber couldn't extract text
-            is_readable = bool(cls_res.readable)
+            is_readable = False if is_blank else bool(cls_res.readable)
             page_cnt = gk.page_count if gk.page_count > 0 else (1 if is_readable else 0)
             doc_infos.append(
                 UploadedDocInfo(
@@ -112,14 +115,16 @@ def execute_pipeline_events(
                     filename=filename,
                     readable=is_readable,
                     page_count=page_cnt,
+                    slot_status=slot_status,
                     classification=cls_res.document_type,
                     confidence=cls_res.confidence,
                     detected_title=cls_res.detected_title,
                     summary=cls_res.summary,
                     engine=engine_label,
                     is_digital=gk.is_digital,
-                    scan_quality_issue=bool(cls_res.scan_quality_issue),
-                    scan_issue_details=cls_res.scan_issue_details,
+                    scan_quality_issue=is_cropped_or_smudged,
+                    scan_issue_details=cls_res.readability_issue_note,
+                    readability_issue_note=cls_res.readability_issue_note,
                 )
             )
         else:
@@ -131,31 +136,36 @@ def execute_pipeline_events(
                         filename=filename,
                         readable=False,
                         page_count=0,
+                        slot_status="BLANK_DOC",
                         classification="WRONG_DOCUMENT",
                         confidence=1.0,
                         detected_title="Unreadable / Corrupt File",
                         summary=f"Could not parse '{filename}' as a valid PDF document.",
                         engine="pdfplumber-deterministic",
                         is_digital=False,
+                        readability_issue_note=f"Could not parse '{filename}' as a readable PDF document.",
                     )
                 )
                 continue
 
-            cls_res = classify_document_fallback(gk.text, filename)
+            cls_res = classify_document_fallback(gk.text, filename, expected_slot=slot)
+            is_cropped_or_smudged = cls_res.slot_status == "CROPPED_OR_SMUDGED"
             doc_infos.append(
                 UploadedDocInfo(
                     slot=slot,  # type: ignore[arg-type]
                     filename=filename,
                     readable=cls_res.readable,
                     page_count=gk.page_count,
+                    slot_status=cls_res.slot_status,
                     classification=cls_res.document_type,
                     confidence=cls_res.confidence,
                     detected_title=cls_res.detected_title,
                     summary=cls_res.summary,
                     engine="pdfplumber-deterministic",
                     is_digital=gk.is_digital,
-                    scan_quality_issue=bool(cls_res.scan_quality_issue),
-                    scan_issue_details=cls_res.scan_issue_details,
+                    scan_quality_issue=is_cropped_or_smudged,
+                    scan_issue_details=cls_res.readability_issue_note,
+                    readability_issue_note=cls_res.readability_issue_note,
                 )
             )
 
@@ -163,7 +173,7 @@ def execute_pipeline_events(
     wrong_or_blurry = [
         d
         for d in doc_infos
-        if d.classification == "WRONG_DOCUMENT" or not d.readable or d.scan_quality_issue
+        if d.slot_status != "CORRECT_DOC" or d.classification == "WRONG_DOCUMENT" or not d.readable
     ]
     s1_status = "warning" if wrong_or_blurry else "completed"
     s1_summary = (
@@ -255,6 +265,15 @@ def execute_pipeline_events(
         tax_doc=tax_ext,
         bank_doc=bank_ext,
         compliance_doc=comp_ext,
+        legal_entity_name_match=(
+            packet_result.legal_entity_name_match if packet_result is not None else None
+        ),
+        bank_beneficiary_name_match=(
+            packet_result.bank_beneficiary_name_match if packet_result is not None else None
+        ),
+        name_match_reasoning=(
+            packet_result.name_match_reasoning if packet_result is not None else None
+        ),
         engine_used=engine_label,
         route=route_label,
         fallback_reason=fallback_reason,

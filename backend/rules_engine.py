@@ -147,24 +147,34 @@ def _levenshtein(a: str, b: str) -> int:
     return prev[-1]
 
 
+def _core_similarity(name_a_norm: str, name_b_norm: str) -> float:
+    """Compute normalized core-name similarity in [0.0, 1.0] after stripping corporate suffixes."""
+    if not name_a_norm or not name_b_norm:
+        return 0.0
+    if name_a_norm == name_b_norm:
+        return 1.0
+    core_a = _strip_corporate_suffixes(name_a_norm)
+    core_b = _strip_corporate_suffixes(name_b_norm)
+    if core_a == core_b:
+        return 1.0
+    return difflib.SequenceMatcher(None, core_a, core_b).ratio()
+
+
 def _name_mismatch_metrics(name_a_norm: str, name_b_norm: str) -> tuple[int, float]:
     """
-    Returns (edit_distance, mismatch_ratio in [0.0, 1.0]) comparing normalized names
+    Returns (edit_distance, core_similarity in [0.0, 1.0]) comparing normalized names
     and their suffix-stripped core business names.
     """
     if not name_a_norm or not name_b_norm:
-        return 999, 1.0
+        return 999, 0.0
     if name_a_norm == name_b_norm:
-        return 0, 0.0
+        return 0, 1.0
 
     core_a = _strip_corporate_suffixes(name_a_norm)
     core_b = _strip_corporate_suffixes(name_b_norm)
     edit_dist = min(_levenshtein(name_a_norm, name_b_norm), _levenshtein(core_a, core_b))
-    ratio_full = difflib.SequenceMatcher(None, name_a_norm, name_b_norm).ratio()
-    ratio_core = difflib.SequenceMatcher(None, core_a, core_b).ratio()
-    # Use core similarity for substantial-mismatch detection so shared "Pvt Ltd" doesn't mask fraud
-    mismatch_ratio = 1.0 - min(ratio_full, ratio_core)
-    return edit_dist, mismatch_ratio
+    core_sim = _core_similarity(name_a_norm, name_b_norm)
+    return edit_dist, core_sim
 
 
 def _parse_iso_date(val: Optional[str]) -> Optional[date]:
@@ -252,8 +262,12 @@ def run_deterministic_rules(
             )
         )
 
-    # Check Tax Document presence & type
-    if not tax_info or not tax_info.readable:
+    # Check Tax Document presence, slot_status & type
+    tax_is_cropped_smudged = bool(
+        tax_info and (tax_info.slot_status == "CROPPED_OR_SMUDGED" or tax_info.scan_quality_issue)
+    )
+    if not tax_info or not tax_info.readable or tax_info.slot_status == "BLANK_DOC":
+        note = (tax_info.readability_issue_note if tax_info else None) or "Missing, blank, or unreadable file"
         checks.append(
             RuleCheckResult(
                 rule_id="R1_TAX_DOC_TYPE",
@@ -261,13 +275,14 @@ def run_deterministic_rules(
                 rule_name="Tax Registration Document Check",
                 status="FAIL",
                 severity="OPERATIONAL",
-                expected="Readable PDF classified as TAX_REGISTRATION",
-                found="Missing or unreadable file",
-                message="Required Tax Registration PDF (GST REG-06 / PAN / W-9 / VAT Cert) is missing or unreadable.",
-                remediation_hint="Upload a clear, readable official Tax Registration Certificate PDF.",
+                expected="Readable PDF classified as TAX_REGISTRATION (CORRECT_DOC)",
+                found=f"{tax_info.slot_status}: {note}" if tax_info else "Missing or unreadable file",
+                message=f"Required Tax Registration PDF is missing, blank, or unreadable ({note}).",
+                remediation_hint="Upload a clear, readable official Tax Registration Certificate PDF (GST REG-06 / PAN / W-9 / VAT Certificate).",
             )
         )
-    elif tax_info.classification != "TAX_REGISTRATION":
+    elif tax_info.slot_status == "WRONG_DOC" or tax_info.classification != "TAX_REGISTRATION":
+        note = tax_info.readability_issue_note or tax_info.summary
         checks.append(
             RuleCheckResult(
                 rule_id="R1_TAX_DOC_TYPE",
@@ -275,9 +290,9 @@ def run_deterministic_rules(
                 rule_name="Tax Registration Document Check",
                 status="FAIL",
                 severity="OPERATIONAL",
-                expected="TAX_REGISTRATION",
-                found=f"{tax_info.classification} ({tax_info.detected_title or tax_info.filename})",
-                message=f"Uploaded tax attachment '{tax_info.filename}' was classified as {tax_info.classification}, not a valid tax registration certificate.",
+                expected="TAX_REGISTRATION (CORRECT_DOC)",
+                found=f"{tax_info.slot_status} / {tax_info.classification} ({tax_info.detected_title or tax_info.filename})",
+                message=f"Uploaded tax attachment '{tax_info.filename}' was classified as {tax_info.slot_status} ({tax_info.classification}). {note}",
                 remediation_hint="Replace the tax document attachment with an official Tax Registration Certificate.",
             )
         )
@@ -295,9 +310,13 @@ def run_deterministic_rules(
             )
         )
 
-    # Check Bank Document presence & type
+    # Check Bank Document presence, slot_status & type
     bank_doc_valid_type = False
-    if not bank_info or not bank_info.readable:
+    bank_is_cropped_smudged = bool(
+        bank_info and (bank_info.slot_status == "CROPPED_OR_SMUDGED" or bank_info.scan_quality_issue)
+    )
+    if not bank_info or not bank_info.readable or bank_info.slot_status == "BLANK_DOC":
+        note = (bank_info.readability_issue_note if bank_info else None) or "Missing, blank, or unreadable file"
         checks.append(
             RuleCheckResult(
                 rule_id="R1_BANK_DOC_TYPE",
@@ -305,13 +324,14 @@ def run_deterministic_rules(
                 rule_name="Bank Proof Document Check",
                 status="FAIL",
                 severity="OPERATIONAL",
-                expected="Readable PDF classified as BANK_PROOF",
-                found="Missing or unreadable file",
-                message="Required Bank Verification Letter / Cancelled Cheque PDF is missing or unreadable.",
+                expected="Readable PDF classified as BANK_PROOF (CORRECT_DOC)",
+                found=f"{bank_info.slot_status}: {note}" if bank_info else "Missing or unreadable file",
+                message=f"Required Bank Verification Letter / Cancelled Cheque PDF is missing, blank, or unreadable ({note}).",
                 remediation_hint="Upload an official Bank Verification Letter on bank letterhead or a pre-printed cancelled cheque.",
             )
         )
-    elif bank_info.classification != "BANK_PROOF":
+    elif bank_info.slot_status == "WRONG_DOC" or bank_info.classification != "BANK_PROOF":
+        note = bank_info.readability_issue_note or bank_info.summary
         checks.append(
             RuleCheckResult(
                 rule_id="R1_BANK_DOC_TYPE",
@@ -323,8 +343,8 @@ def run_deterministic_rules(
                 found=f"{bank_info.classification} — {bank_info.detected_title or bank_info.filename}",
                 message=(
                     f"Wrong document attached in Bank Proof slot: '{bank_info.filename}' "
-                    f"is classified as {bank_info.classification} ({bank_info.detected_title or 'Unrecognized'}). "
-                    f"{bank_info.summary}"
+                    f"is classified as {bank_info.slot_status} ({bank_info.detected_title or 'Unrecognized'}). "
+                    f"{note}"
                 ),
                 remediation_hint=(
                     "Upload an official Bank Account Verification Letter on bank letterhead "
@@ -350,7 +370,11 @@ def run_deterministic_rules(
 
     # Optional Compliance Document type check
     if comp_info:
-        if not comp_info.readable or comp_info.classification != "COMPLIANCE_CERT":
+        if (
+            not comp_info.readable
+            or comp_info.slot_status in {"WRONG_DOC", "BLANK_DOC"}
+            or comp_info.classification != "COMPLIANCE_CERT"
+        ):
             checks.append(
                 RuleCheckResult(
                     rule_id="R1_COMPLIANCE_DOC_TYPE",
@@ -359,9 +383,9 @@ def run_deterministic_rules(
                     status="FAIL",
                     severity="OPERATIONAL",
                     expected="COMPLIANCE_CERT",
-                    found=f"{comp_info.classification} ({comp_info.filename})",
+                    found=f"{comp_info.slot_status} / {comp_info.classification} ({comp_info.filename})",
                     message=f"Attached compliance document '{comp_info.filename}' is not a valid Compliance / CA / MSME Certificate.",
-                    remediation_hint="Upload a valid CA Turnover, MSME Udyam, or Good Standing Certificate.",
+                    remediation_hint="Upload a valid CA Turnover, Net Worth, MSME Udyam, Shop & Establishment, ISO, or Incorporation Certificate.",
                 )
             )
         else:
@@ -378,13 +402,21 @@ def run_deterministic_rules(
                 )
             )
 
-    # Scan readability check (cropped/smudged digits flagged by Gemini multimodal/text inspection)
-    scan_issues = [d for d in documents if d.scan_quality_issue]
+    # Scan readability check (CROPPED_OR_SMUDGED flagged by Gemini multimodal/text inspection)
+    scan_issues = [
+        d
+        for d in documents
+        if d.slot_status == "CROPPED_OR_SMUDGED" or d.scan_quality_issue
+    ]
     if scan_issues:
         issue_summaries = []
         for d in scan_issues:
             slot_label = d.slot.replace("_document", "").title()
-            detail = d.scan_issue_details or "critical digits or text appear cropped, smudged, or illegible"
+            detail = (
+                d.readability_issue_note
+                or d.scan_issue_details
+                or "critical digits or text appear cropped, smudged, or illegible"
+            )
             issue_summaries.append(f"{slot_label} ({d.filename}): {detail}")
         checks.append(
             RuleCheckResult(
@@ -396,7 +428,7 @@ def run_deterministic_rules(
                 expected="Clear, uncropped, fully legible documents with all digits visible",
                 found=" | ".join(issue_summaries),
                 message=(
-                    "One or more scanned documents contain cropped, smudged, or illegible fields: "
+                    "One or more scanned documents are cropped or smudged: "
                     + "; ".join(issue_summaries)
                     + "."
                 ),
@@ -771,7 +803,20 @@ def run_deterministic_rules(
         secondary_match = (not sec_tax) or (not doc_sec) or (doc_sec == sec_tax)
 
         sec_label = "GSTIN" if country == "IN" else "State/Indirect Tax ID"
-        if primary_match and secondary_match:
+        if tax_is_cropped_smudged and (not doc_tax or (sec_tax and not doc_sec)):
+            checks.append(
+                RuleCheckResult(
+                    rule_id="R2_TAX_DOC_CROSSMATCH",
+                    rule_group="Rule 2 · Jurisdiction Tax & Routing",
+                    rule_name="Form vs. Tax Certificate ID Cross-Match",
+                    status="WARN",
+                    severity="OPERATIONAL",
+                    expected=f"Form Tax ID: {tax_id}" + (f" | {sec_label}: {sec_tax}" if sec_tax else ""),
+                    found="Deferred — tax digits cropped/smudged on scan",
+                    message="Tax ID cross-match deferred until a clear, uncropped Tax Registration document is uploaded.",
+                )
+            )
+        elif primary_match and secondary_match:
             tax_doc_crossmatch_ok = True
             checks.append(
                 RuleCheckResult(
@@ -802,13 +847,16 @@ def run_deterministic_rules(
             )
 
     # =========================================================================
-    # RULE 3: ENTITY & BANK BENEFICIARY CROSS-MATCH (FRAUD PREVENTION)
+    # RULE 3: ENTITY & BANK BENEFICIARY CROSS-MATCH (HYBRID SEMANTIC + 0.80 GUARDRAIL)
     # =========================================================================
     form_legal_norm = normalize_entity_name(form.legal_entity_name)
     form_dba_norm = normalize_entity_name(form.dba_trade_name)
     form_holder_norm = normalize_entity_name(form.bank_account_holder)
     tax_legal_norm = normalize_entity_name(tax_ext.extracted_legal_name if tax_ext else "")
     tax_dba_norm = normalize_entity_name(tax_ext.extracted_dba_name if tax_ext else "")
+
+    gemini_entity_verdict = extracted.legal_entity_name_match
+    gemini_bank_verdict = extracted.bank_beneficiary_name_match
 
     # Pre-check bank account & routing coordinates so we know if statutory IDs match 100%
     bank_coords_match_ok = False
@@ -833,6 +881,8 @@ def run_deterministic_rules(
     statutory_ids_match_100 = (
         tax_doc_crossmatch_ok
         and (bank_coords_match_ok or not bank_coords_evaluated)
+        and not tax_is_cropped_smudged
+        and not bank_is_cropped_smudged
         and not any(
             c.status == "FAIL" and c.rule_id.startswith("R2_")
             for c in checks
@@ -843,19 +893,27 @@ def run_deterministic_rules(
     authorized_names_norm: set[str] = {n for n in [form_legal_norm] if n}
     dba_bridge_verified = False
     dba_bridge_detail = ""
-    form_tax_typo_dist = 0
+    entity_typo_reconciled = False
 
     if tax_ext and tax_info and tax_info.classification == "TAX_REGISTRATION":
-        # Check if Tax Certificate officially links Legal Name <-> Trading As / DBA Name
-        if tax_legal_norm and tax_dba_norm and tax_legal_norm != tax_dba_norm:
-            d_legal, _ = _name_mismatch_metrics(form_legal_norm, tax_legal_norm)
-            d_dba, _ = _name_mismatch_metrics(form_legal_norm, tax_dba_norm)
-            d_form_dba_legal, _ = _name_mismatch_metrics(form_dba_norm, tax_legal_norm)
-            d_form_dba_dba, _ = _name_mismatch_metrics(form_dba_norm, tax_dba_norm)
+        # True DBA bridge exists only when Legal Name and Trade Name have distinct core business names
+        # (e.g., "Meridian Freight Holdings Ltd" trading as "NovaPay Logistics", NOT "Acme Pvt Ltd" vs "Acme")
+        tax_legal_core = _strip_corporate_suffixes(tax_legal_norm)
+        tax_dba_core = _strip_corporate_suffixes(tax_dba_norm)
+        has_distinct_dba = bool(
+            tax_legal_core and tax_dba_core and tax_legal_core != tax_dba_core
+        )
+
+        if has_distinct_dba:
+            _, sim_legal = _name_mismatch_metrics(form_legal_norm, tax_legal_norm)
+            _, sim_dba = _name_mismatch_metrics(form_legal_norm, tax_dba_norm)
+            _, sim_form_dba_legal = _name_mismatch_metrics(form_dba_norm, tax_legal_norm)
+            _, sim_form_dba_dba = _name_mismatch_metrics(form_dba_norm, tax_dba_norm)
             if (
                 form_legal_norm in {tax_legal_norm, tax_dba_norm}
                 or (form_dba_norm and form_dba_norm in {tax_legal_norm, tax_dba_norm})
-                or min(d_legal, d_dba, d_form_dba_legal, d_form_dba_dba) <= 2
+                or max(sim_legal, sim_dba, sim_form_dba_legal, sim_form_dba_dba) >= 0.80
+                or gemini_entity_verdict == "DBA_ALIAS_MATCH"
             ):
                 authorized_names_norm.add(tax_legal_norm)
                 authorized_names_norm.add(tax_dba_norm)
@@ -864,37 +922,75 @@ def run_deterministic_rules(
                     f"'{tax_ext.extracted_legal_name}' trading as '{tax_ext.extracted_dba_name}'"
                 )
         elif tax_legal_norm:
-            d_tax, r_tax = _name_mismatch_metrics(form_legal_norm, tax_legal_norm)
-            if d_tax == 0:
+            d_tax, sim_tax = _name_mismatch_metrics(form_legal_norm, tax_legal_norm)
+            if sim_tax == 1.0 and gemini_entity_verdict != "DIFFERENT_ENTITY":
                 authorized_names_norm.add(tax_legal_norm)
                 if tax_dba_norm:
                     authorized_names_norm.add(tax_dba_norm)
-            elif d_tax <= 2 and r_tax < 0.30 and statutory_ids_match_100:
-                form_tax_typo_dist = d_tax
+            elif (
+                statutory_ids_match_100
+                and sim_tax >= 0.80
+                and (
+                    gemini_entity_verdict == "BENIGN_TYPO_OR_VARIANT"
+                    or (gemini_entity_verdict is None and d_tax <= 2)
+                )
+            ):
+                entity_typo_reconciled = True
                 authorized_names_norm.add(tax_legal_norm)
                 if tax_dba_norm:
                     authorized_names_norm.add(tax_dba_norm)
+                audit_notes.append(
+                    f"Reconciled Benign Form Typo: Form legal entity '{form.legal_entity_name}' vs. "
+                    f"Tax Certificate '{tax_ext.extracted_legal_name}' "
+                    f"(core similarity: {round(sim_tax * 100)}%, statutory IDs match 100%)."
+                )
+            elif not tax_is_cropped_smudged and (
+                sim_tax < 0.80 or gemini_entity_verdict == "DIFFERENT_ENTITY"
+            ):
+                checks.append(
+                    RuleCheckResult(
+                        rule_id="R3_ENTITY_NAME_MISMATCH",
+                        rule_group="Rule 3 · Entity & Bank Fraud Controls",
+                        rule_name="Legal Entity vs. Tax Certificate Name Validation",
+                        status="FAIL",
+                        severity="CRITICAL",
+                        expected=form.legal_entity_name,
+                        found=f"{tax_ext.extracted_legal_name} (core similarity: {round(sim_tax * 100)}%)",
+                        message=(
+                            f"CRITICAL ENTITY MISMATCH: Tax certificate legal entity '{tax_ext.extracted_legal_name}' "
+                            f"does not match applicant '{form.legal_entity_name}' "
+                            f"(core similarity: {round(sim_tax * 100)}%"
+                            + (f", semantic check: {gemini_entity_verdict}" if gemini_entity_verdict else "")
+                            + ")."
+                        ),
+                        remediation_hint=(
+                            "Submit a Tax Registration Certificate belonging directly to the applying legal entity."
+                        ),
+                    )
+                )
 
     if bank_doc_valid_type and bank_ext:
         doc_holder = bank_ext.extracted_account_holder or ""
         doc_holder_norm = normalize_entity_name(doc_holder)
-        bank_scan_issue = bool(bank_info and bank_info.scan_quality_issue)
 
-        # Also evaluate mismatch between form bank_account_holder and legal_entity_name / dba_trade_name
+        # Evaluate core similarity between form bank_account_holder and applicant/authorized names
         form_holder_targets = {n for n in [form_legal_norm, form_dba_norm] if n} | authorized_names_norm
-        form_holder_best_dist, form_holder_best_ratio = min(
+        _, form_holder_core_sim = max(
             (_name_mismatch_metrics(form_holder_norm, t) for t in form_holder_targets),
-            key=lambda x: (x[1], x[0]),
-            default=(0, 0.0),
-        ) if form_holder_norm else (0, 0.0)
+            key=lambda x: (x[1], -x[0]),
+            default=(0, 1.0),
+        ) if form_holder_norm else (0, 1.0)
 
-        doc_holder_best_dist, doc_holder_best_ratio = min(
+        doc_holder_best_dist, doc_holder_core_sim = max(
             (_name_mismatch_metrics(doc_holder_norm, t) for t in authorized_names_norm),
-            key=lambda x: (x[1], x[0]),
-            default=(999, 1.0),
-        ) if doc_holder_norm else (999, 1.0)
+            key=lambda x: (x[1], -x[0]),
+            default=(999, 0.0),
+        ) if doc_holder_norm else (999, 0.0)
 
-        if bank_scan_issue and not doc_holder_norm:
+        # Also measure direct form_legal_norm vs doc_holder_norm for audit note reporting
+        form_vs_doc_dist, form_vs_doc_core_sim = _name_mismatch_metrics(form_legal_norm, doc_holder_norm)
+
+        if bank_is_cropped_smudged and not doc_holder_norm:
             checks.append(
                 RuleCheckResult(
                     rule_id="R3_BENEFICIARY_MATCH",
@@ -904,56 +1000,19 @@ def run_deterministic_rules(
                     severity="OPERATIONAL",
                     expected=form.legal_entity_name,
                     found="Unreadable on scanned bank proof — re-upload requested",
-                    message="Beneficiary name could not be reliably read due to scan legibility issues on the bank document.",
+                    message="Beneficiary name could not be reliably read due to cropped or smudged scan quality on the bank document.",
                 )
             )
-        elif form_holder_norm and form_holder_best_ratio >= 0.30 and not dba_bridge_verified:
-            checks.append(
-                RuleCheckResult(
-                    rule_id="R3_CRITICAL_FRAUD_MISMATCH",
-                    rule_group="Rule 3 · Entity & Bank Fraud Controls",
-                    rule_name="Bank Beneficiary Anti-Diversion Check",
-                    status="FAIL",
-                    severity="CRITICAL",
-                    expected=f"{form.legal_entity_name}"
-                    + (f" / DBA: {form.dba_trade_name}" if form.dba_trade_name else ""),
-                    found=f"Form Bank Holder: {form.bank_account_holder} (~{round(form_holder_best_ratio * 100)}% mismatch)",
-                    message=(
-                        f"CRITICAL_FRAUD_MISMATCH: Submitted bank account holder '{form.bank_account_holder}' "
-                        f"shows a substantial ({round(form_holder_best_ratio * 100)}%) mismatch against "
-                        f"applicant '{form.legal_entity_name}' with no verified DBA/Trade Name linkage."
-                    ),
-                    remediation_hint=(
-                        "Third-party bank beneficiary accounts are strictly prohibited. "
-                        "Provide a corporate bank account held directly by the registered legal entity."
-                    ),
-                )
+        elif (
+            doc_holder_norm
+            and dba_bridge_verified
+            and (
+                doc_holder_norm in authorized_names_norm
+                or doc_holder_core_sim >= 0.80
+                or gemini_bank_verdict == "DBA_ALIAS_MATCH"
             )
-        elif doc_holder_norm and doc_holder_norm == form_legal_norm:
-            suffix_note = (
-                " (normalized corporate suffix match)"
-                if doc_holder.strip().lower() != form.legal_entity_name.strip().lower()
-                else ""
-            )
-            checks.append(
-                RuleCheckResult(
-                    rule_id="R3_BENEFICIARY_MATCH",
-                    rule_group="Rule 3 · Entity & Bank Fraud Controls",
-                    rule_name="Bank Beneficiary vs. Legal Entity Cross-Match",
-                    status="PASS",
-                    severity="INFO",
-                    expected=form.legal_entity_name,
-                    found=doc_holder,
-                    message=f"Bank proof beneficiary '{doc_holder}' matches legal entity '{form.legal_entity_name}'{suffix_note}.",
-                )
-            )
-            if form_tax_typo_dist > 0 and tax_ext and tax_ext.extracted_legal_name:
-                audit_notes.append(
-                    f"Minor Form Name Typo Auto-Approved: Form legal name '{form.legal_entity_name}' differs by "
-                    f"{form_tax_typo_dist} character(s) from tax certificate '{tax_ext.extracted_legal_name}', "
-                    f"while statutory tax and bank IDs match 100%."
-                )
-        elif doc_holder_norm and doc_holder_norm in authorized_names_norm and dba_bridge_verified:
+            and gemini_bank_verdict != "DIFFERENT_ENTITY"
+        ):
             checks.append(
                 RuleCheckResult(
                     rule_id="R3_BENEFICIARY_MATCH",
@@ -974,34 +1033,10 @@ def run_deterministic_rules(
                 f"({dba_bridge_detail}). Bank beneficiary '{doc_holder}' confirmed."
             )
         elif (
-            doc_holder_norm
-            and doc_holder_best_dist <= 2
-            and doc_holder_best_ratio < 0.30
-            and statutory_ids_match_100
+            form_holder_norm
+            and form_holder_core_sim < 0.80
+            and not dba_bridge_verified
         ):
-            form_vs_doc_dist, _ = _name_mismatch_metrics(form_legal_norm, doc_holder_norm)
-            effective_typo_dist = form_vs_doc_dist if form_vs_doc_dist > 0 else max(doc_holder_best_dist, form_tax_typo_dist)
-            checks.append(
-                RuleCheckResult(
-                    rule_id="R3_BENEFICIARY_MATCH",
-                    rule_group="Rule 3 · Entity & Bank Fraud Controls",
-                    rule_name="Bank Beneficiary vs. Legal Entity Cross-Match",
-                    status="PASS",
-                    severity="INFO",
-                    expected=form.legal_entity_name,
-                    found=f"{doc_holder} (1–2 char typo tolerated; statutory IDs 100% match)",
-                    message=(
-                        f"Bank beneficiary '{doc_holder}' matches '{form.legal_entity_name}' within a minor "
-                        f"{effective_typo_dist}-character typo tolerance with 100% statutory ID verification."
-                    ),
-                )
-            )
-            audit_notes.append(
-                f"Minor Name Typo Auto-Approved: Form entity '{form.legal_entity_name}' vs. verified beneficiary "
-                f"'{doc_holder}' (edit distance: {effective_typo_dist}; statutory tax and bank IDs match 100%)."
-            )
-        elif (not doc_holder_norm) or doc_holder_best_ratio >= 0.30:
-            pct_str = f" (~{round(doc_holder_best_ratio * 100)}% mismatch)" if doc_holder_norm else ""
             checks.append(
                 RuleCheckResult(
                     rule_id="R3_CRITICAL_FRAUD_MISMATCH",
@@ -1011,10 +1046,103 @@ def run_deterministic_rules(
                     severity="CRITICAL",
                     expected=f"{form.legal_entity_name}"
                     + (f" / DBA: {form.dba_trade_name}" if form.dba_trade_name else ""),
-                    found=(doc_holder + pct_str) if doc_holder else "(No account holder name found on bank proof)",
+                    found=f"Form Bank Holder: {form.bank_account_holder} (core similarity: {round(form_holder_core_sim * 100)}%)",
+                    message=(
+                        f"CRITICAL_FRAUD_MISMATCH: Submitted bank account holder '{form.bank_account_holder}' "
+                        f"failed the 80% core-name similarity guardrail ({round(form_holder_core_sim * 100)}%) against "
+                        f"applicant '{form.legal_entity_name}' with no verified DBA/Trade Name linkage."
+                    ),
+                    remediation_hint=(
+                        "Third-party bank beneficiary accounts are strictly prohibited. "
+                        "Provide a corporate bank account held directly by the registered legal entity."
+                    ),
+                )
+            )
+        elif (
+            doc_holder_norm
+            and form_vs_doc_core_sim == 1.0
+            and gemini_bank_verdict != "DIFFERENT_ENTITY"
+        ):
+            suffix_note = (
+                " (normalized corporate suffix match)"
+                if doc_holder.strip().lower() != form.legal_entity_name.strip().lower()
+                else ""
+            )
+            checks.append(
+                RuleCheckResult(
+                    rule_id="R3_BENEFICIARY_MATCH",
+                    rule_group="Rule 3 · Entity & Bank Fraud Controls",
+                    rule_name="Bank Beneficiary vs. Legal Entity Cross-Match",
+                    status="PASS",
+                    severity="INFO",
+                    expected=form.legal_entity_name,
+                    found=doc_holder,
+                    message=f"Bank proof beneficiary '{doc_holder}' matches legal entity '{form.legal_entity_name}'{suffix_note}.",
+                )
+            )
+        elif (
+            doc_holder_norm
+            and statutory_ids_match_100
+            and doc_holder_core_sim >= 0.80
+            and form_holder_core_sim >= 0.80
+            and gemini_bank_verdict != "DIFFERENT_ENTITY"
+            and (
+                gemini_bank_verdict == "BENIGN_TYPO_OR_VARIANT"
+                or gemini_entity_verdict == "BENIGN_TYPO_OR_VARIANT"
+                or (gemini_bank_verdict is None and doc_holder_best_dist <= 2)
+                or entity_typo_reconciled
+            )
+        ):
+            checks.append(
+                RuleCheckResult(
+                    rule_id="R3_BENEFICIARY_MATCH",
+                    rule_group="Rule 3 · Entity & Bank Fraud Controls",
+                    rule_name="Bank Beneficiary vs. Legal Entity Cross-Match",
+                    status="PASS",
+                    severity="INFO",
+                    expected=form.legal_entity_name,
+                    found=f"{doc_holder} (Benign typo reconciled; core similarity {round(form_vs_doc_core_sim * 100)}%)",
+                    message=(
+                        f"Bank beneficiary '{doc_holder}' reconciled against '{form.legal_entity_name}' "
+                        f"as a benign minor typo (core similarity: {round(form_vs_doc_core_sim * 100)}%, "
+                        f"statutory tax and bank IDs match 100%)."
+                    ),
+                )
+            )
+            if not entity_typo_reconciled:
+                audit_notes.append(
+                    f"Reconciled Benign Form Typo: Form entity '{form.legal_entity_name}' vs. verified bank beneficiary "
+                    f"'{doc_holder}' (core similarity: {round(form_vs_doc_core_sim * 100)}%, edit distance: {form_vs_doc_dist}; "
+                    f"statutory tax and bank IDs match 100%)."
+                )
+        elif (
+            (not doc_holder_norm)
+            or doc_holder_core_sim < 0.80
+            or gemini_bank_verdict == "DIFFERENT_ENTITY"
+        ):
+            sim_str = (
+                f" (core similarity: {round(doc_holder_core_sim * 100)}%)"
+                if doc_holder_norm
+                else ""
+            )
+            verdict_str = (
+                f" · semantic check: {gemini_bank_verdict}"
+                if gemini_bank_verdict == "DIFFERENT_ENTITY"
+                else ""
+            )
+            checks.append(
+                RuleCheckResult(
+                    rule_id="R3_CRITICAL_FRAUD_MISMATCH",
+                    rule_group="Rule 3 · Entity & Bank Fraud Controls",
+                    rule_name="Bank Beneficiary Anti-Diversion Check",
+                    status="FAIL",
+                    severity="CRITICAL",
+                    expected=f"{form.legal_entity_name}"
+                    + (f" / DBA: {form.dba_trade_name}" if form.dba_trade_name else ""),
+                    found=(doc_holder + sim_str) if doc_holder else "(No account holder name found on bank proof)",
                     message=(
                         f"CRITICAL_FRAUD_MISMATCH: Bank verification letter names beneficiary "
-                        f"'{doc_holder or 'UNKNOWN'}'{pct_str}, which does not match applicant "
+                        f"'{doc_holder or 'UNKNOWN'}'{sim_str}{verdict_str}, which does not match applicant "
                         f"'{form.legal_entity_name}' nor any verified DBA/Trade Name on the official Tax Certificate."
                     ),
                     remediation_hint=(
@@ -1033,10 +1161,10 @@ def run_deterministic_rules(
                     status="FAIL",
                     severity="OPERATIONAL",
                     expected=form.legal_entity_name,
-                    found=f"{doc_holder} (~{round(doc_holder_best_ratio * 100)}% variance)",
+                    found=f"{doc_holder} (core similarity: {round(doc_holder_core_sim * 100)}%)",
                     message=(
-                        f"Bank proof beneficiary '{doc_holder}' differs from '{form.legal_entity_name}' "
-                        f"beyond the 1–2 character typo threshold (edit distance: {doc_holder_best_dist})."
+                        f"Bank proof beneficiary '{doc_holder}' differs slightly from '{form.legal_entity_name}' "
+                        f"and could not be auto-reconciled because statutory IDs did not match 100%."
                     ),
                     remediation_hint=(
                         "Confirm the exact registered legal entity name or submit a bank verification letter "
@@ -1046,7 +1174,9 @@ def run_deterministic_rules(
             )
 
         # Bank Account Number & Routing Code cross-match (Form vs Bank Proof)
-        if bank_coords_evaluated:
+        if bank_coords_evaluated and not (
+            bank_is_cropped_smudged and not bank_coords_match_ok
+        ):
             if bank_coords_match_ok:
                 checks.append(
                     RuleCheckResult(
@@ -1467,6 +1597,12 @@ def _format_plain_email_bullet(
         return (
             f"The tax ID on your form ({c.expected}) doesn't match what's shown on your attached tax certificate ({c.found}). "
             f"Please confirm the correct ID or send the matching official tax certificate."
+        )
+
+    if rid == "R3_ENTITY_NAME_MISMATCH":
+        return (
+            f"The legal entity name on your attached tax certificate ({c.found}) doesn't match the applying entity ({entity}). "
+            f"Please submit a Tax Registration Certificate registered directly under {entity}."
         )
 
     if rid == "R3_CRITICAL_FRAUD_MISMATCH":

@@ -222,23 +222,25 @@ Submitted Vendor Form Context:
 Uploaded Document Slots Present:
 {slot_list_desc}
 
-STRICT CLASSIFICATION RULES (Stage 1):
+STRICT CLASSIFICATION RULES (Stage 1 — Document Integrity):
 1. Only populate classification & extraction fields for slots that were actually uploaded ({', '.join(present_slots)}). Leave absent slots null.
-2. Document types:
-   - TAX_REGISTRATION: Official tax registration certificates such as Indian GST REG-06, PAN card/record, US W-9/EIN letter, UK HMRC VAT certificate, EU/German USt-IdNr/VAT registration, UAE TRN, Australia ABN.
-   - BANK_PROOF: Official bank verification letter, bank account confirmation letter, cancelled cheque, or bank statement header confirming account holder, account number, and routing code.
-   - COMPLIANCE_CERT: ALWAYS classify ALL of the following as COMPLIANCE_CERT with readable=true, REGARDLESS of expiry date or whether a UDIN is present:
+2. For each uploaded slot, classify `slot_status` into EXACTLY ONE of:
+   - `CORRECT_DOC`: The uploaded PDF genuinely belongs in this slot AND all key identifiers are clearly legible.
+   - `WRONG_DOC`: A readable document was uploaded, but it is the wrong type for this slot (e.g., a commercial/hosting invoice or utility bill uploaded in `bank_document`, or a bank letter uploaded in `tax_document`).
+   - `BLANK_DOC`: The file is blank, empty, corrupt, or contains no meaningful compliance document content.
+   - `CROPPED_OR_SMUDGED`: The document is the right type, BUT critical digits or fields (such as smudged `0`/`O` or `4`/`6` digits, cropped GSTIN/PAN/VAT digits, cut-off account number or IFSC/routing code, obscured beneficiary name, or blurry scan text) cannot be read with 100% certainty. NEVER guess smudged or cropped characters—set `slot_status = "CROPPED_OR_SMUDGED"`, leave the unreadable field `null`, and write a clear, specific `readability_issue_note` telling the vendor exactly which field/digits need a clearer re-upload.
+3. Also set `document_type`:
+   - `TAX_REGISTRATION`: Official tax registration certificates (Indian GST REG-06, PAN card/record, US W-9/EIN letter, UK HMRC VAT certificate, EU/German USt-IdNr/VAT registration, UAE TRN, Australia ABN).
+   - `BANK_PROOF`: Official bank verification letter, bank account confirmation letter, cancelled cheque, or bank statement header confirming account holder, account number, and routing code.
+   - `COMPLIANCE_CERT`: ALWAYS classify ALL of the following as `slot_status = "CORRECT_DOC"` and `document_type = "COMPLIANCE_CERT"` (`readable = true`), REGARDLESS of expiry date or whether a UDIN is present:
        * Chartered Accountant (CA) Turnover Certificates (with or without UDIN)
        * CA Net Worth Certificates (with or without UDIN)
        * MSME / Udyam Registration Certificates
        * Shop & Establishment Certificates / Gumasta Licenses
        * ISO Certificates (e.g., ISO 9001, ISO 27001)
        * Certificate of Incorporation / Certificate of Good Standing
-       Even if a CA Turnover Certificate is expired (e.g. from FY 2023-24 / 2024-25), it is STILL a valid COMPLIANCE_CERT with readable=true — NEVER mark an expired CA certificate as WRONG_DOCUMENT or readable=false!
-   - WRONG_DOCUMENT: Commercial invoices, hosting bills, blank/corrupt pages, unrelated flyers, or documents clearly belonging to a wrong category (e.g., a commercial invoice uploaded in the bank_document slot).
-3. Scan Readability Detection:
-   - If a scanned document or mobile photo has cropped, smudged, blurred, glare-washed, or partially illegible critical identifiers (such as account number digits, IFSC/routing code, PAN/GSTIN/VAT digits, beneficiary name, or expiry date), set `scan_quality_issue = true`, explain specifically which digits/fields are cropped or smudged in `scan_issue_details`, and DO NOT guess illegible digits (leave unreadable values null).
-   - If the document is clear and legible, set `scan_quality_issue = false` and `scan_issue_details = null`.
+       Even if a CA Turnover Certificate is expired (e.g., FY 2023-24 / 2024-25), it is STILL `CORRECT_DOC` (`COMPLIANCE_CERT`, `readable = true`) — extract `expiry_date` verbatim!
+   - `WRONG_DOCUMENT`: Use when `slot_status` is `WRONG_DOC` or `BLANK_DOC`.
 
 STRICT EXTRACTION RULES (Stage 2):
 - Never copy form values blindly; extract ONLY what is genuinely present in each respective document.
@@ -258,10 +260,18 @@ STRICT EXTRACTION RULES (Stage 2):
   * `name_printed_on_proof`: true if beneficiary name is printed on the bank proof/cheque.
 - For `compliance_doc`:
   * `cert_type`: e.g., 'CA Turnover Certificate', 'CA Net Worth Certificate', 'MSME Udyam Certificate', 'Shop & Establishment Certificate', 'ISO Certificate', 'Certificate of Incorporation'.
-  * `expiry_date`: Certificate expiry / valid-till date normalized to YYYY-MM-DD (e.g., '31 March 2025' -> '2025-03-31'). Also copy the exact same YYYY-MM-DD value into `cert_expiry_date`.
+  * `expiry_date`: Certificate expiry / valid-till date verbatim normalized to YYYY-MM-DD (e.g., '31 March 2025' -> '2025-03-31'). Copy the exact same value into `cert_expiry_date`.
   * `cert_expiry_date`: Same YYYY-MM-DD expiry date as `expiry_date`.
   * `cert_entity_name`: Entity name named on the certificate.
   * `cert_status`: ACTIVE, EXPIRED, SUSPENDED, or REVOKED.
+
+SEMANTIC NAME RESOLUTION (Stage 2):
+Classify BOTH `legal_entity_name_match` (Form `legal_entity_name`/`dba_trade_name` vs. Tax Certificate legal/DBA name) AND `bank_beneficiary_name_match` (Bank Proof `extracted_account_holder` & Form `bank_account_holder` vs. Form `legal_entity_name` / Tax Certificate legal & DBA names) into EXACTLY ONE of:
+- `EXACT_OR_SUFFIX_MATCH`: Identical legal name or standard corporate suffix/punctuation variant (`Pvt Ltd` <-> `Private Limited`, `Ltd` <-> `Limited`, `Inc.` <-> `Inc`, `LLP` <-> `Limited Liability Partnership`).
+- `BENIGN_TYPO_OR_VARIANT`: Same real-world business entity with only a minor 1–2 letter human spelling typo or spacing difference on the form (e.g., 'Kiran Precison Components' vs 'Kiran Precision Components').
+- `DBA_ALIAS_MATCH`: Different trading/brand name officially bridged on the Tax Certificate (`Legal Name` + `Trading As / DBA`, e.g., `Meridian Freight Holdings Ltd` trading as `NovaPay Logistics`).
+- `DIFFERENT_ENTITY`: Unrelated company, subsidiary, individual, or third-party entity (e.g., `Mehta Industrial Engineering Pvt Ltd` vs `Mehta Global Trading Co.`).
+Provide a concise 1-sentence explanation in `name_match_reasoning`.
 """
 
     if route == "A_TEXT_GEMINI" and extracted_texts is not None:
@@ -442,17 +452,19 @@ def _extract_field(text: str, labels: list[str]) -> Optional[str]:
 
 
 def classify_document_fallback(
-    text: str, filename: str
+    text: str, filename: str, expected_slot: Optional[str] = None
 ) -> DocumentClassificationResult:
     """Deterministic pdfplumber classifier used only as fallback if Gemini fails."""
     upper = (text or "").upper()
     if not upper or len(upper) < 25:
         return DocumentClassificationResult(
+            slot_status="BLANK_DOC",
             document_type="WRONG_DOCUMENT",
             readable=False,
             confidence=0.95,
             detected_title="Blank or Unreadable Document",
             summary=f"Uploaded file '{filename}' contains no extractable compliance text.",
+            readability_issue_note=f"Uploaded file '{filename}' appears blank or unreadable.",
         )
 
     # Check explicit invoice / wrong document markers FIRST
@@ -466,12 +478,26 @@ def classify_document_fallback(
         inv_match = re.search(r"INVOICE\s*#?([A-Z0-9\-]+)", upper)
         inv_ref = f" ({inv_match.group(1)})" if inv_match else ""
         return DocumentClassificationResult(
+            slot_status="WRONG_DOC",
             document_type="WRONG_DOCUMENT",
             readable=True,
             confidence=0.98,
             detected_title=f"{title}{inv_ref}",
             summary=f"Detected commercial billing invoice{inv_ref} instead of an onboarding compliance proof.",
+            readability_issue_note=f"Uploaded '{title}{inv_ref}' instead of the required verification proof.",
         )
+
+    expected_type_map = {
+        "tax_document": "TAX_REGISTRATION",
+        "bank_document": "BANK_PROOF",
+        "compliance_document": "COMPLIANCE_CERT",
+    }
+
+    def _slot_status_for(detected_type: str) -> str:
+        exp = expected_type_map.get(expected_slot or "")
+        if exp and detected_type != exp:
+            return "WRONG_DOC"
+        return "CORRECT_DOC"
 
     cat_field = (_extract_field(text, ["Document Category"]) or "").upper()
     if cat_field in {"TAX_REGISTRATION", "BANK_PROOF", "COMPLIANCE_CERT"}:
@@ -481,6 +507,7 @@ def classify_document_fallback(
             "COMPLIANCE_CERT": "Compliance / CA Certificate",
         }
         return DocumentClassificationResult(
+            slot_status=_slot_status_for(cat_field),  # type: ignore[arg-type]
             document_type=cat_field,  # type: ignore[arg-type]
             readable=True,
             confidence=0.97,
@@ -554,6 +581,7 @@ def classify_document_fallback(
         or "ISO 27001" in upper
     ):
         return DocumentClassificationResult(
+            slot_status=_slot_status_for("COMPLIANCE_CERT"),  # type: ignore[arg-type]
             document_type="COMPLIANCE_CERT",
             readable=True,
             confidence=0.94,
@@ -564,15 +592,18 @@ def classify_document_fallback(
     best_score = max(bank_hits, tax_hits, comp_hits)
     if best_score < 2:
         return DocumentClassificationResult(
+            slot_status="WRONG_DOC",
             document_type="WRONG_DOCUMENT",
             readable=True,
             confidence=0.85,
             detected_title="Unrecognized Document",
             summary="Document lacks recognizable tax registration, bank proof, or compliance certificate markers.",
+            readability_issue_note=f"'{filename}' could not be recognized as a valid tax, bank, or compliance document.",
         )
 
     if comp_hits >= bank_hits and comp_hits >= tax_hits:
         return DocumentClassificationResult(
+            slot_status=_slot_status_for("COMPLIANCE_CERT"),  # type: ignore[arg-type]
             document_type="COMPLIANCE_CERT",
             readable=True,
             confidence=0.93,
@@ -581,6 +612,7 @@ def classify_document_fallback(
         )
     if bank_hits >= tax_hits:
         return DocumentClassificationResult(
+            slot_status=_slot_status_for("BANK_PROOF"),  # type: ignore[arg-type]
             document_type="BANK_PROOF",
             readable=True,
             confidence=0.94,
@@ -588,6 +620,7 @@ def classify_document_fallback(
             summary="Identified bank account verification letter / beneficiary banking markers.",
         )
     return DocumentClassificationResult(
+        slot_status=_slot_status_for("TAX_REGISTRATION"),  # type: ignore[arg-type]
         document_type="TAX_REGISTRATION",
         readable=True,
         confidence=0.94,
