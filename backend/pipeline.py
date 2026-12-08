@@ -8,11 +8,13 @@ from typing import Any, AsyncGenerator, Optional
 
 from backend import database
 from backend.extractor import (
-    classify_document,
-    extract_bank_document,
-    extract_compliance_document,
-    extract_tax_document,
-    inspect_and_read_pdf,
+    PdfGatekeeperInfo,
+    analyze_packet_with_gemini,
+    classify_document_fallback,
+    extract_bank_fallback,
+    extract_compliance_fallback,
+    extract_tax_fallback,
+    inspect_pdf_gatekeeper,
 )
 from backend.rules_engine import (
     normalize_entity_name,
@@ -20,6 +22,7 @@ from backend.rules_engine import (
     run_deterministic_rules,
 )
 from backend.schemas import (
+    DocumentClassificationResult,
     ExtractedBundle,
     OnboardingResult,
     StageResult,
@@ -27,14 +30,17 @@ from backend.schemas import (
     VendorFormInput,
 )
 
+SLOT_ORDER = ("tax_document", "bank_document", "compliance_document")
+
 
 def execute_pipeline_events(
     form: VendorFormInput,
     files: dict[str, Optional[tuple[str, bytes]]],
 ) -> list[dict[str, Any]]:
     """
-    Synchronous execution of the 4-stage verification pipeline, returning the ordered
-    list of stage telemetry events plus the final OnboardingResult.
+    Synchronous execution of the 4-stage verification pipeline using the 2-route
+    Packet Gatekeeper (Route A: pdfplumber+gemini | Route B: gemini-multimodal),
+    returning ordered stage telemetry events plus the final OnboardingResult.
     """
     events: list[dict[str, Any]] = []
     stages: list[StageResult] = []
@@ -44,7 +50,7 @@ def execute_pipeline_events(
     created_at = datetime.now(timezone.utc).isoformat()
 
     # =========================================================================
-    # STAGE 1: INTAKE & DOCUMENT CLASSIFICATION
+    # STAGE 1: INTAKE, 2-ROUTE PACKET GATEKEEPER & ALWAYS-GEMINI CLASSIFICATION
     # =========================================================================
     events.append(
         {
@@ -56,72 +62,149 @@ def execute_pipeline_events(
     )
     t1 = time.perf_counter()
 
-    raw_texts: dict[str, str] = {}
     raw_bytes: dict[str, bytes] = {}
-    doc_infos: list[UploadedDocInfo] = []
-    s1_engines: set[str] = set()
+    filenames: dict[str, str] = {}
+    gatekeeper_map: dict[str, PdfGatekeeperInfo] = {}
 
-    for slot in ("tax_document", "bank_document", "compliance_document"):
+    for slot in SLOT_ORDER:
         item = files.get(slot)
         if not item:
             continue
         filename, content = item
-        readable, page_count, text = inspect_and_read_pdf(content)
-        raw_texts[slot] = text
+        if not content:
+            continue
+        filenames[slot] = filename
         raw_bytes[slot] = content
+        gatekeeper_map[slot] = inspect_pdf_gatekeeper(content)
 
-        if not readable:
+    # Execute 2-Route Always-Gemini Classification + Extraction
+    packet_result, engine_label, route_label, fallback_reason = analyze_packet_with_gemini(
+        form=form,
+        raw_bytes_map=raw_bytes,
+        filenames=filenames,
+        gatekeeper_map=gatekeeper_map,
+    )
+
+    cls_by_slot: dict[str, Optional[DocumentClassificationResult]] = {}
+    if packet_result is not None:
+        cls_by_slot = {
+            "tax_document": packet_result.tax_classification,
+            "bank_document": packet_result.bank_classification,
+            "compliance_document": packet_result.compliance_classification,
+        }
+
+    doc_infos: list[UploadedDocInfo] = []
+    for slot in SLOT_ORDER:
+        if slot not in raw_bytes:
+            continue
+        filename = filenames[slot]
+        gk = gatekeeper_map[slot]
+
+        if packet_result is not None and cls_by_slot.get(slot) is not None:
+            cls_res = cls_by_slot[slot]
+            assert cls_res is not None
+            # In Route B multimodal, Gemini can read scanned/photo PDFs even if pdfplumber couldn't extract text
+            is_readable = bool(cls_res.readable)
+            page_cnt = gk.page_count if gk.page_count > 0 else (1 if is_readable else 0)
             doc_infos.append(
                 UploadedDocInfo(
                     slot=slot,  # type: ignore[arg-type]
                     filename=filename,
-                    readable=False,
-                    page_count=0,
-                    classification="WRONG_DOCUMENT",
-                    confidence=1.0,
-                    detected_title="Unreadable / Corrupt File",
-                    summary=f"Could not parse '{filename}' as a valid PDF document.",
-                    engine="pdfplumber-deterministic",
+                    readable=is_readable,
+                    page_count=page_cnt,
+                    classification=cls_res.document_type,
+                    confidence=cls_res.confidence,
+                    detected_title=cls_res.detected_title,
+                    summary=cls_res.summary,
+                    engine=engine_label,
+                    is_digital=gk.is_digital,
+                    scan_quality_issue=bool(cls_res.scan_quality_issue),
+                    scan_issue_details=cls_res.scan_issue_details,
                 )
             )
-            s1_engines.add("pdfplumber-deterministic")
-            continue
+        else:
+            # Deterministic pdfplumber fallback (only if Gemini errored or API key missing)
+            if not gk.readable:
+                doc_infos.append(
+                    UploadedDocInfo(
+                        slot=slot,  # type: ignore[arg-type]
+                        filename=filename,
+                        readable=False,
+                        page_count=0,
+                        classification="WRONG_DOCUMENT",
+                        confidence=1.0,
+                        detected_title="Unreadable / Corrupt File",
+                        summary=f"Could not parse '{filename}' as a valid PDF document.",
+                        engine="pdfplumber-deterministic",
+                        is_digital=False,
+                    )
+                )
+                continue
 
-        cls_res, eng = classify_document(content, text, filename)
-        s1_engines.add(eng)
-        doc_infos.append(
-            UploadedDocInfo(
-                slot=slot,  # type: ignore[arg-type]
-                filename=filename,
-                readable=True,
-                page_count=page_count,
-                classification=cls_res.document_type,
-                confidence=cls_res.confidence,
-                detected_title=cls_res.detected_title,
-                summary=cls_res.summary,
-                engine=eng,
+            cls_res = classify_document_fallback(gk.text, filename)
+            doc_infos.append(
+                UploadedDocInfo(
+                    slot=slot,  # type: ignore[arg-type]
+                    filename=filename,
+                    readable=cls_res.readable,
+                    page_count=gk.page_count,
+                    classification=cls_res.document_type,
+                    confidence=cls_res.confidence,
+                    detected_title=cls_res.detected_title,
+                    summary=cls_res.summary,
+                    engine="pdfplumber-deterministic",
+                    is_digital=gk.is_digital,
+                    scan_quality_issue=bool(cls_res.scan_quality_issue),
+                    scan_issue_details=cls_res.scan_issue_details,
+                )
             )
-        )
 
     s1_ms = max(1, int((time.perf_counter() - t1) * 1000))
-    wrong_docs = [d for d in doc_infos if d.classification == "WRONG_DOCUMENT" or not d.readable]
-    s1_status = "warning" if wrong_docs else "completed"
-    s1_engine_str = " + ".join(sorted(s1_engines)) if s1_engines else "pdfplumber-deterministic"
+    wrong_or_blurry = [
+        d
+        for d in doc_infos
+        if d.classification == "WRONG_DOCUMENT" or not d.readable or d.scan_quality_issue
+    ]
+    s1_status = "warning" if wrong_or_blurry else "completed"
     s1_summary = (
-        f"Processed {len(doc_infos)} PDF(s): "
-        + ", ".join(f"{d.slot.replace('_document', '')}={d.classification}" for d in doc_infos)
+        f"Route {route_label} · Processed {len(doc_infos)} PDF(s): "
+        + ", ".join(
+            f"{d.slot.replace('_document', '')}={d.classification}" for d in doc_infos
+        )
         if doc_infos
         else "No supporting PDF attachments provided."
     )
+
+    s1_details: dict[str, Any] = {
+        "route": route_label,
+        "all_digital": all(gk.is_digital for gk in gatekeeper_map.values())
+        if gatekeeper_map
+        else False,
+        "gatekeeper": {
+            slot: {
+                "is_digital": gk.is_digital,
+                "page_count": gk.page_count,
+                "min_non_ws_per_page": gk.min_non_ws_per_page,
+                "max_raster_ratio": gk.max_raster_ratio,
+                "min_sanity_ratio": gk.min_sanity_ratio,
+                "reason": gk.reason,
+            }
+            for slot, gk in gatekeeper_map.items()
+        },
+        "documents": [d.model_dump() for d in doc_infos],
+    }
+    if fallback_reason:
+        s1_details["fallback_reason"] = fallback_reason
+
     stage1 = StageResult(
         stage_number=1,
         stage_key="intake_classification",
         stage_name="Intake & Document Classification",
         status=s1_status,  # type: ignore[arg-type]
         latency_ms=s1_ms,
-        engine=s1_engine_str,
+        engine=engine_label,
         summary=s1_summary,
-        details={"documents": [d.model_dump() for d in doc_infos]},
+        details=s1_details,
     )
     stages.append(stage1)
     events.append({"event": "stage_complete", "stage": stage1.model_dump()})
@@ -143,32 +226,38 @@ def execute_pipeline_events(
     tax_ext = None
     bank_ext = None
     comp_ext = None
-    s2_engines: set[str] = set()
 
     if "tax_document" in docs_by_slot and docs_by_slot["tax_document"].classification == "TAX_REGISTRATION":
-        tax_ext, eng = extract_tax_document(
-            raw_bytes["tax_document"], raw_texts["tax_document"]
-        )
-        s2_engines.add(eng)
+        if packet_result is not None and packet_result.tax_doc is not None:
+            tax_ext = packet_result.tax_doc
+        else:
+            tax_ext = extract_tax_fallback(gatekeeper_map["tax_document"].text)
 
     if "bank_document" in docs_by_slot and docs_by_slot["bank_document"].classification == "BANK_PROOF":
-        bank_ext, eng = extract_bank_document(
-            raw_bytes["bank_document"], raw_texts["bank_document"]
-        )
-        s2_engines.add(eng)
+        if packet_result is not None and packet_result.bank_doc is not None:
+            bank_ext = packet_result.bank_doc
+        else:
+            bank_ext = extract_bank_fallback(gatekeeper_map["bank_document"].text)
 
     if "compliance_document" in docs_by_slot and docs_by_slot["compliance_document"].classification == "COMPLIANCE_CERT":
-        comp_ext, eng = extract_compliance_document(
-            raw_bytes["compliance_document"], raw_texts["compliance_document"]
-        )
-        s2_engines.add(eng)
+        if packet_result is not None and packet_result.compliance_doc is not None:
+            comp_ext = packet_result.compliance_doc
+            exp = comp_ext.expiry_date or comp_ext.cert_expiry_date
+            if exp:
+                comp_ext.expiry_date = exp
+                comp_ext.cert_expiry_date = exp
+        else:
+            comp_ext = extract_compliance_fallback(
+                gatekeeper_map["compliance_document"].text
+            )
 
-    s2_engine_str = " + ".join(sorted(s2_engines)) if s2_engines else "pdfplumber-deterministic"
     extracted = ExtractedBundle(
         tax_doc=tax_ext,
         bank_doc=bank_ext,
         compliance_doc=comp_ext,
-        engine_used=s2_engine_str,
+        engine_used=engine_label,
+        route=route_label,
+        fallback_reason=fallback_reason,
     )
     s2_ms = max(1, int((time.perf_counter() - t2) * 1000))
     extracted_parts = []
@@ -179,19 +268,23 @@ def execute_pipeline_events(
     if comp_ext:
         extracted_parts.append("Compliance Cert")
 
+    s2_details = extracted.model_dump()
+    if fallback_reason:
+        s2_details["fallback_reason"] = fallback_reason
+
     stage2 = StageResult(
         stage_number=2,
         stage_key="structured_extraction",
         stage_name="Multimodal Field Extraction",
         status="completed" if extracted_parts else "warning",
         latency_ms=s2_ms,
-        engine=s2_engine_str,
+        engine=engine_label,
         summary=(
-            f"Extracted structured JSON schemas from: {', '.join(extracted_parts)}."
+            f"Extracted structured JSON schemas ({engine_label}) from: {', '.join(extracted_parts)}."
             if extracted_parts
             else "No valid documents available for structured schema extraction."
         ),
-        details=extracted.model_dump(),
+        details=s2_details,
     )
     stages.append(stage2)
     events.append({"event": "stage_complete", "stage": stage2.model_dump()})
@@ -299,7 +392,7 @@ def execute_pipeline_events(
         total_latency_ms=total_ms,
     )
 
-    # Persist to SQLite audit trail
+    # Persist to SQLite / PostgreSQL audit trail
     norm_legal = normalize_entity_name(
         (tax_ext.extracted_legal_name if tax_ext and tax_ext.extracted_legal_name else None)
         or form.legal_entity_name

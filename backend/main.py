@@ -68,17 +68,31 @@ def _safe_fixture_path(filename: str) -> Optional[Path]:
     return path
 
 
+async def _read_upload_bytes_once(upload: Optional[UploadFile]) -> Optional[tuple[str, bytes]]:
+    """Read an UploadFile stream exactly once into memory so downstream steps never see 0-byte streams."""
+    if upload is None or not upload.filename:
+        return None
+    try:
+        await upload.seek(0)
+    except Exception:
+        pass
+    data = await upload.read()
+    if not data:
+        return None
+    return (upload.filename, data)
+
+
 async def _resolve_file_slot(
-    upload: Optional[UploadFile], preset_filename: Optional[str]
+    pre_read: Optional[tuple[str, bytes]], preset_filename: Optional[str]
 ) -> Optional[tuple[str, bytes]]:
-    if upload is not None and upload.filename:
-        data = await upload.read()
-        if data:
-            return (upload.filename, data)
+    if pre_read is not None and len(pre_read[1]) > 0:
+        return pre_read
     if preset_filename and preset_filename.strip():
         path = _safe_fixture_path(preset_filename.strip())
         if path:
-            return (path.name, path.read_bytes())
+            raw = path.read_bytes()
+            if raw:
+                return (path.name, raw)
     return None
 
 
@@ -168,11 +182,16 @@ async def _parse_submission_packet(
         contact_email=contact_email,
         scenario_key=scenario_key,
     )
+    # Read all uploaded file bytes once upfront into memory before pdfplumber / Gemini
+    tax_pre = await _read_upload_bytes_once(tax_document)
+    bank_pre = await _read_upload_bytes_once(bank_document)
+    compliance_pre = await _read_upload_bytes_once(compliance_document)
+
     files = {
-        "tax_document": await _resolve_file_slot(tax_document, tax_preset_file),
-        "bank_document": await _resolve_file_slot(bank_document, bank_preset_file),
+        "tax_document": await _resolve_file_slot(tax_pre, tax_preset_file),
+        "bank_document": await _resolve_file_slot(bank_pre, bank_preset_file),
         "compliance_document": await _resolve_file_slot(
-            compliance_document, compliance_preset_file
+            compliance_pre, compliance_preset_file
         ),
     }
     return form, files

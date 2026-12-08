@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import io
+import json
+import logging
 import os
 import re
+import time
+from dataclasses import dataclass
 from typing import Optional
 
 import pdfplumber
@@ -12,14 +16,33 @@ from backend.schemas import (
     BankDocExtraction,
     ComplianceDocExtraction,
     DocumentClassificationResult,
+    ExtractionResult,
     ForeignTaxPolicyResult,
     TaxDocExtraction,
+    VendorFormInput,
 )
 
 # Load .env from project root if present
 load_dotenv(override=True)
 
-GEMINI_MODEL = "gemini-3.5-flash-lite"
+logger = logging.getLogger(__name__)
+
+GEMINI_MODEL = (os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
+
+# Characters considered valid alphanumeric / standard punctuation for digital text sanity check
+_SANITY_CHAR_RE = re.compile(r"[A-Za-z0-9.,:/\-()&@#%₹$£€+'\"_;\[\]!?*+=<>|~`]")
+
+
+@dataclass
+class PdfGatekeeperInfo:
+    readable: bool
+    page_count: int
+    text: str
+    is_digital: bool
+    min_non_ws_per_page: int
+    max_raster_ratio: float
+    min_sanity_ratio: float
+    reason: str
 
 
 def _get_gemini_client():
@@ -32,57 +55,379 @@ def _get_gemini_client():
 
         return genai.Client(
             api_key=api_key,
-            http_options=types.HttpOptions(timeout=20_000),
+            http_options=types.HttpOptions(timeout=30_000),
         )
-    except Exception:
+    except Exception as exc:
+        logger.exception("Failed to initialize google-genai Client: %s", exc)
         return None
 
 
-def inspect_and_read_pdf(pdf_bytes: bytes) -> tuple[bool, int, str]:
-    """Verify PDF readability and extract plain text via pdfplumber."""
+def inspect_pdf_gatekeeper(pdf_bytes: bytes) -> PdfGatekeeperInfo:
+    """
+    Inspect a PDF via pdfplumber using io.BytesIO(pdf_bytes) to determine whether
+    it qualifies as clean born-digital text (Route A) or requires multimodal vision (Route B).
+
+    A PDF is digital iff EVERY page has:
+      - >= 60 non-whitespace characters
+      - real `page.chars` text objects AND no single raster image covering >80% of page area
+      - >= 0.75 alphanumeric/punctuation sanity ratio
+    """
     if not pdf_bytes or len(pdf_bytes) < 64:
-        return False, 0, ""
+        return PdfGatekeeperInfo(
+            readable=False,
+            page_count=0,
+            text="",
+            is_digital=False,
+            min_non_ws_per_page=0,
+            max_raster_ratio=0.0,
+            min_sanity_ratio=0.0,
+            reason="Empty or too-small PDF payload (<64 bytes).",
+        )
+
     try:
         with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
             page_count = len(pdf.pages)
             if page_count == 0:
-                return False, 0, ""
-            texts = []
-            for page in pdf.pages:
-                t = page.extract_text() or ""
-                texts.append(t)
+                return PdfGatekeeperInfo(
+                    readable=False,
+                    page_count=0,
+                    text="",
+                    is_digital=False,
+                    min_non_ws_per_page=0,
+                    max_raster_ratio=0.0,
+                    min_sanity_ratio=0.0,
+                    reason="PDF contains 0 pages.",
+                )
+
+            texts: list[str] = []
+            all_pages_digital = True
+            min_non_ws = 10**9
+            max_raster = 0.0
+            min_sanity = 1.0
+            reasons: list[str] = []
+
+            for idx, page in enumerate(pdf.pages, start=1):
+                page_text = page.extract_text() or ""
+                texts.append(page_text)
+
+                non_ws = re.sub(r"\s+", "", page_text)
+                non_ws_len = len(non_ws)
+                min_non_ws = min(min_non_ws, non_ws_len)
+
+                has_chars = len(getattr(page, "chars", None) or []) > 0
+
+                page_w = float(getattr(page, "width", 0) or 0)
+                page_h = float(getattr(page, "height", 0) or 0)
+                page_area = page_w * page_h
+                page_raster_ratio = 0.0
+                if page_area > 0:
+                    for img in getattr(page, "images", None) or []:
+                        iw = float(img.get("width", 0) or 0)
+                        ih = float(img.get("height", 0) or 0)
+                        if iw <= 0 and "x1" in img and "x0" in img:
+                            iw = abs(float(img["x1"]) - float(img["x0"]))
+                        if ih <= 0 and "bottom" in img and "top" in img:
+                            ih = abs(float(img["bottom"]) - float(img["top"]))
+                        ratio = min(1.0, (iw * ih) / page_area)
+                        if ratio > page_raster_ratio:
+                            page_raster_ratio = ratio
+                max_raster = max(max_raster, page_raster_ratio)
+
+                if non_ws_len > 0:
+                    sane_count = len(_SANITY_CHAR_RE.findall(non_ws))
+                    sanity_ratio = sane_count / non_ws_len
+                else:
+                    sanity_ratio = 0.0
+                min_sanity = min(min_sanity, sanity_ratio)
+
+                if non_ws_len < 60:
+                    all_pages_digital = False
+                    reasons.append(f"p{idx}: only {non_ws_len} non-ws chars (<60)")
+                if not has_chars:
+                    all_pages_digital = False
+                    reasons.append(f"p{idx}: no pdfplumber text chars")
+                if page_raster_ratio > 0.80:
+                    all_pages_digital = False
+                    reasons.append(f"p{idx}: full-page raster image ({page_raster_ratio:.0%} > 80%)")
+                if sanity_ratio < 0.75:
+                    all_pages_digital = False
+                    reasons.append(f"p{idx}: low text sanity ratio ({sanity_ratio:.2f} < 0.75)")
+
             combined = "\n".join(texts).strip()
-            return True, page_count, combined
-    except Exception:
-        return False, 0, ""
+            return PdfGatekeeperInfo(
+                readable=True,
+                page_count=page_count,
+                text=combined,
+                is_digital=all_pages_digital,
+                min_non_ws_per_page=0 if min_non_ws == 10**9 else min_non_ws,
+                max_raster_ratio=round(max_raster, 3),
+                min_sanity_ratio=round(min_sanity, 3),
+                reason="Clean born-digital PDF" if all_pages_digital else "; ".join(reasons),
+            )
+    except Exception as exc:
+        logger.warning("pdfplumber failed to parse PDF (%s); will route to multimodal if non-empty.", exc)
+        # Keep readable=False for pdfplumber, but non-empty PDFs can still be tried via Route B multimodal
+        return PdfGatekeeperInfo(
+            readable=False,
+            page_count=0,
+            text="",
+            is_digital=False,
+            min_non_ws_per_page=0,
+            max_raster_ratio=0.0,
+            min_sanity_ratio=0.0,
+            reason=f"pdfplumber parse error: {exc}",
+        )
 
 
-def _call_gemini_pdf_schema(pdf_bytes: bytes, prompt: str, schema_cls):
+def inspect_and_read_pdf(pdf_bytes: bytes) -> tuple[bool, int, str]:
+    """Backward-compatible wrapper returning (readable, page_count, text)."""
+    info = inspect_pdf_gatekeeper(pdf_bytes)
+    return info.readable, info.page_count, info.text
+
+
+def _build_packet_prompt(
+    form: VendorFormInput,
+    present_slots: list[str],
+    filenames: dict[str, str],
+    route: str,
+    extracted_texts: Optional[dict[str, str]] = None,
+) -> str:
+    form_summary = json.dumps(
+        {
+            "legal_entity_name": form.legal_entity_name,
+            "dba_trade_name": form.dba_trade_name,
+            "entity_constitution": form.entity_constitution,
+            "country_code": form.country_code,
+            "billing_state": form.billing_state,
+            "tax_id": form.tax_id,
+            "secondary_tax_id": form.secondary_tax_id,
+            "bank_account_holder": form.bank_account_holder,
+            "account_number": form.account_number,
+            "account_type": form.account_type,
+            "routing_code": form.routing_code,
+        },
+        indent=2,
+    )
+
+    slot_list_desc = "\n".join(
+        f"- {slot}: filename='{filenames.get(slot, '')}'" for slot in present_slots
+    )
+
+    instructions = f"""You are a senior vendor onboarding & KYC document verification AI.
+Analyze the uploaded vendor onboarding documents alongside the submitted vendor form below and return strict JSON matching the response schema.
+
+Submitted Vendor Form Context:
+{form_summary}
+
+Uploaded Document Slots Present:
+{slot_list_desc}
+
+STRICT CLASSIFICATION RULES (Stage 1):
+1. Only populate classification & extraction fields for slots that were actually uploaded ({', '.join(present_slots)}). Leave absent slots null.
+2. Document types:
+   - TAX_REGISTRATION: Official tax registration certificates such as Indian GST REG-06, PAN card/record, US W-9/EIN letter, UK HMRC VAT certificate, EU/German USt-IdNr/VAT registration, UAE TRN, Australia ABN.
+   - BANK_PROOF: Official bank verification letter, bank account confirmation letter, cancelled cheque, or bank statement header confirming account holder, account number, and routing code.
+   - COMPLIANCE_CERT: ALWAYS classify ALL of the following as COMPLIANCE_CERT with readable=true, REGARDLESS of expiry date or whether a UDIN is present:
+       * Chartered Accountant (CA) Turnover Certificates (with or without UDIN)
+       * CA Net Worth Certificates (with or without UDIN)
+       * MSME / Udyam Registration Certificates
+       * Shop & Establishment Certificates / Gumasta Licenses
+       * ISO Certificates (e.g., ISO 9001, ISO 27001)
+       * Certificate of Incorporation / Certificate of Good Standing
+       Even if a CA Turnover Certificate is expired (e.g. from FY 2023-24 / 2024-25), it is STILL a valid COMPLIANCE_CERT with readable=true — NEVER mark an expired CA certificate as WRONG_DOCUMENT or readable=false!
+   - WRONG_DOCUMENT: Commercial invoices, hosting bills, blank/corrupt pages, unrelated flyers, or documents clearly belonging to a wrong category (e.g., a commercial invoice uploaded in the bank_document slot).
+3. Scan Readability Detection:
+   - If a scanned document or mobile photo has cropped, smudged, blurred, glare-washed, or partially illegible critical identifiers (such as account number digits, IFSC/routing code, PAN/GSTIN/VAT digits, beneficiary name, or expiry date), set `scan_quality_issue = true`, explain specifically which digits/fields are cropped or smudged in `scan_issue_details`, and DO NOT guess illegible digits (leave unreadable values null).
+   - If the document is clear and legible, set `scan_quality_issue = false` and `scan_issue_details = null`.
+
+STRICT EXTRACTION RULES (Stage 2):
+- Never copy form values blindly; extract ONLY what is genuinely present in each respective document.
+- For `tax_doc`:
+  * `extracted_legal_name`: Legal entity name printed on tax certificate.
+  * `extracted_dba_name`: Trade Name / Trading As / DBA printed on tax certificate (null if none).
+  * `extracted_tax_id`: Primary tax ID (e.g., 10-char Indian PAN, UK VAT GB..., US EIN, UAE TRN, AU ABN, DE VAT). For Indian GST-only certificates where PAN is not separately printed, leave `extracted_tax_id` null and put the 15-char GSTIN in `extracted_secondary_tax_id`.
+  * `extracted_secondary_tax_id`: 15-char Indian GSTIN if present (or secondary state tax ID).
+  * `extracted_state`: State / region jurisdiction shown on the tax certificate.
+  * `registration_status`: ACTIVE, SUSPENDED, EXPIRED, or CANCELLED.
+  * `expiry_date`: Expiry / valid-till date normalized to YYYY-MM-DD (or null if not shown).
+- For `bank_doc`:
+  * `extracted_account_holder`: Exact account holder / beneficiary name printed on bank proof.
+  * `extracted_account_number`: Exact account number / IBAN printed on bank proof.
+  * `extracted_routing_code`: IFSC / Sort Code / ABA / SWIFT / BSB printed on bank proof.
+  * `extracted_account_type`: Normalize to 'Current / Commercial' or 'Savings / Personal' when stated.
+  * `name_printed_on_proof`: true if beneficiary name is printed on the bank proof/cheque.
+- For `compliance_doc`:
+  * `cert_type`: e.g., 'CA Turnover Certificate', 'CA Net Worth Certificate', 'MSME Udyam Certificate', 'Shop & Establishment Certificate', 'ISO Certificate', 'Certificate of Incorporation'.
+  * `expiry_date`: Certificate expiry / valid-till date normalized to YYYY-MM-DD (e.g., '31 March 2025' -> '2025-03-31'). Also copy the exact same YYYY-MM-DD value into `cert_expiry_date`.
+  * `cert_expiry_date`: Same YYYY-MM-DD expiry date as `expiry_date`.
+  * `cert_entity_name`: Entity name named on the certificate.
+  * `cert_status`: ACTIVE, EXPIRED, SUSPENDED, or REVOKED.
+"""
+
+    if route == "A_TEXT_GEMINI" and extracted_texts is not None:
+        text_sections: list[str] = []
+        for slot in present_slots:
+            txt = extracted_texts.get(slot, "")
+            # Cap extremely long documents safely while keeping full compliance content
+            trimmed = txt[:18000]
+            text_sections.append(
+                f"=== BEGIN {slot.upper()} ({filenames.get(slot, '')}) ===\n"
+                f"{trimmed}\n"
+                f"=== END {slot.upper()} ==="
+            )
+        instructions += "\nEXTRACTED UNICODE DOCUMENT TEXTS:\n\n" + "\n\n".join(text_sections)
+
+    return instructions
+
+
+def _sync_compliance_expiry(comp: Optional[ComplianceDocExtraction]) -> Optional[ComplianceDocExtraction]:
+    if comp is None:
+        return None
+    val = comp.expiry_date or comp.cert_expiry_date
+    if val:
+        comp.expiry_date = val
+        comp.cert_expiry_date = val
+    return comp
+
+
+def analyze_packet_with_gemini(
+    form: VendorFormInput,
+    raw_bytes_map: dict[str, bytes],
+    filenames: dict[str, str],
+    gatekeeper_map: dict[str, PdfGatekeeperInfo],
+) -> tuple[Optional[ExtractionResult], str, str, Optional[str]]:
+    """
+    2-Route Packet Gatekeeper + Always-Gemini Classification & Extraction.
+
+    - Route A (`all_digital == True`): passes extracted Unicode texts + form inputs to Gemini (`engine="pdfplumber+gemini"`).
+    - Route B (`any_messy == True`): passes raw PDF bytes with explicit `mime_type="application/pdf"` + form inputs to Gemini (`engine="gemini-multimodal"`).
+
+    Returns: (ExtractionResult | None, engine_label, route_label, fallback_reason | None)
+    """
+    present_slots = [
+        slot
+        for slot in ("tax_document", "bank_document", "compliance_document")
+        if slot in raw_bytes_map and len(raw_bytes_map[slot]) > 0
+    ]
+    if not present_slots:
+        return None, "pdfplumber-deterministic", "NO_DOCUMENTS", "No non-empty PDF documents uploaded."
+
+    all_digital = all(
+        gatekeeper_map.get(slot) is not None and gatekeeper_map[slot].is_digital
+        for slot in present_slots
+    )
+    route = "A_TEXT_GEMINI" if all_digital else "B_MULTIMODAL_GEMINI"
+    engine_label = "pdfplumber+gemini" if all_digital else "gemini-multimodal"
+
     client = _get_gemini_client()
     if client is None:
-        return None
+        reason = "GEMINI_API_KEY is missing or Gemini client initialization failed."
+        logger.warning("Skipping Gemini (%s): %s", route, reason)
+        return None, "pdfplumber-deterministic", route, reason
+
     try:
         from google.genai import types
 
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=[
-                types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"),
-                prompt,
-            ],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=schema_cls,
-                temperature=0.0,
-            ),
-        )
+        if all_digital:
+            extracted_texts = {slot: gatekeeper_map[slot].text for slot in present_slots}
+            prompt = _build_packet_prompt(
+                form=form,
+                present_slots=present_slots,
+                filenames=filenames,
+                route=route,
+                extracted_texts=extracted_texts,
+            )
+            contents = [prompt]
+        else:
+            prompt = _build_packet_prompt(
+                form=form,
+                present_slots=present_slots,
+                filenames=filenames,
+                route=route,
+                extracted_texts=None,
+            )
+            contents = [prompt]
+            for slot in present_slots:
+                pdf_bytes = raw_bytes_map[slot]
+                if not pdf_bytes:
+                    continue
+                contents.append(
+                    f"Attached PDF for slot '{slot}' (filename: '{filenames.get(slot, '')}'):"
+                )
+                # Always hardcode mime_type="application/pdf" (never rely on file.content_type)
+                contents.append(
+                    types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
+                )
+
+        last_exc: Optional[Exception] = None
+        response = None
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = client.models.generate_content(
+                    model=GEMINI_MODEL,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=ExtractionResult,
+                        temperature=0.0,
+                    ),
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                err_str = str(exc)
+                is_transient = (
+                    "503" in err_str
+                    or "UNAVAILABLE" in err_str
+                    or "429" in err_str
+                    or "RESOURCE_EXHAUSTED" in err_str
+                )
+                if is_transient and attempt < max_attempts:
+                    backoff = 1.5 * attempt
+                    logger.warning(
+                        "Transient Gemini error on %s (attempt %d/%d, route=%s): %s. Retrying in %.1fs...",
+                        GEMINI_MODEL,
+                        attempt,
+                        max_attempts,
+                        route,
+                        err_str,
+                        backoff,
+                    )
+                    time.sleep(backoff)
+                    continue
+                raise
+
+        if response is None and last_exc is not None:
+            raise last_exc
+
+        parsed: Optional[ExtractionResult] = None
         if getattr(response, "parsed", None) is not None:
-            return response.parsed
-        if response.text:
-            return schema_cls.model_validate_json(response.text)
-    except Exception:
-        return None
-    return None
+            parsed = response.parsed
+        elif getattr(response, "text", None):
+            parsed = ExtractionResult.model_validate_json(response.text)
+
+        if parsed is None:
+            reason = "Gemini returned an empty response payload."
+            logger.error("Gemini packet analysis returned empty response (route=%s)", route)
+            return None, "pdfplumber-deterministic", route, reason
+
+        parsed.compliance_doc = _sync_compliance_expiry(parsed.compliance_doc)
+        return parsed, engine_label, route, None
+
+    except Exception as exc:
+        logger.exception(
+            "Gemini API call failed in analyze_packet_with_gemini (model=%s, route=%s): %s",
+            GEMINI_MODEL,
+            route,
+            exc,
+        )
+        return None, "pdfplumber-deterministic", route, str(exc)
+
+
+# =============================================================================
+# DETERMINISTIC PDFPLUMBER FALLBACKS (Used ONLY when Gemini is unavailable/errors)
+# =============================================================================
 
 
 def _extract_field(text: str, labels: list[str]) -> Optional[str]:
@@ -96,35 +441,18 @@ def _extract_field(text: str, labels: list[str]) -> Optional[str]:
     return None
 
 
-def classify_document(
-    pdf_bytes: bytes, text: str, filename: str
-) -> tuple[DocumentClassificationResult, str]:
-    """Stage 1: Classify uploaded PDF via Gemini 3.5 Flash-Lite or deterministic pdfplumber rules."""
-    prompt = (
-        "Classify this vendor onboarding PDF into exactly one of: "
-        "TAX_REGISTRATION (e.g. GST REG-06, PAN, W-9, HMRC VAT, foreign tax registration), "
-        "BANK_PROOF (e.g. Bank Verification Letter, cancelled cheque, bank account confirmation), "
-        "COMPLIANCE_CERT (e.g. CA Turnover Certificate, MSME Udyam, Good Standing Certificate), "
-        "or WRONG_DOCUMENT (e.g. commercial invoice, hosting bill, blank page, unrelated sheet). "
-        "Return strict JSON matching the schema."
-    )
-    gemini_res = _call_gemini_pdf_schema(
-        pdf_bytes, prompt, DocumentClassificationResult
-    )
-    if gemini_res is not None:
-        return gemini_res, GEMINI_MODEL
-
-    # Deterministic pdfplumber fallback
-    upper = text.upper()
+def classify_document_fallback(
+    text: str, filename: str
+) -> DocumentClassificationResult:
+    """Deterministic pdfplumber classifier used only as fallback if Gemini fails."""
+    upper = (text or "").upper()
     if not upper or len(upper) < 25:
-        return (
-            DocumentClassificationResult(
-                document_type="WRONG_DOCUMENT",
-                confidence=0.95,
-                detected_title="Blank or Unreadable Document",
-                summary=f"Uploaded file '{filename}' contains no extractable compliance text.",
-            ),
-            "pdfplumber-deterministic",
+        return DocumentClassificationResult(
+            document_type="WRONG_DOCUMENT",
+            readable=False,
+            confidence=0.95,
+            detected_title="Blank or Unreadable Document",
+            summary=f"Uploaded file '{filename}' contains no extractable compliance text.",
         )
 
     # Check explicit invoice / wrong document markers FIRST
@@ -137,14 +465,12 @@ def classify_document(
         title = _extract_field(text, ["Document Title"]) or "Commercial Invoice"
         inv_match = re.search(r"INVOICE\s*#?([A-Z0-9\-]+)", upper)
         inv_ref = f" ({inv_match.group(1)})" if inv_match else ""
-        return (
-            DocumentClassificationResult(
-                document_type="WRONG_DOCUMENT",
-                confidence=0.98,
-                detected_title=f"{title}{inv_ref}",
-                summary=f"Detected commercial billing invoice{inv_ref} instead of an onboarding compliance proof.",
-            ),
-            "pdfplumber-deterministic",
+        return DocumentClassificationResult(
+            document_type="WRONG_DOCUMENT",
+            readable=True,
+            confidence=0.98,
+            detected_title=f"{title}{inv_ref}",
+            summary=f"Detected commercial billing invoice{inv_ref} instead of an onboarding compliance proof.",
         )
 
     cat_field = (_extract_field(text, ["Document Category"]) or "").upper()
@@ -154,17 +480,37 @@ def classify_document(
             "BANK_PROOF": "Bank Verification Letter",
             "COMPLIANCE_CERT": "Compliance / CA Certificate",
         }
-        return (
-            DocumentClassificationResult(
-                document_type=cat_field,  # type: ignore[arg-type]
-                confidence=0.97,
-                detected_title=titles[cat_field],
-                summary=f"Classified as {cat_field} via structured document header & field markers.",
-            ),
-            "pdfplumber-deterministic",
+        return DocumentClassificationResult(
+            document_type=cat_field,  # type: ignore[arg-type]
+            readable=True,
+            confidence=0.97,
+            detected_title=titles[cat_field],
+            summary=f"Classified as {cat_field} via structured document header & field markers.",
         )
 
-    # General keyword scoring fallback for arbitrary user PDFs
+    # Explicit compliance certificate markers (CA Turnover / Net Worth with or without UDIN, MSME, Shop & Est, ISO, Incorporation)
+    comp_hits = sum(
+        1
+        for kw in [
+            "TURNOVER CERTIFICATE",
+            "NET WORTH CERTIFICATE",
+            "CHARTERED ACCOUNTANT",
+            "UDYAM",
+            "MSME",
+            "SHOP AND ESTABLISHMENT",
+            "SHOP & ESTABLISHMENT",
+            "GUMASTA",
+            "ISO 9001",
+            "ISO 27001",
+            "ISO CERTIFICATE",
+            "CERTIFICATE OF INCORPORATION",
+            "GOOD STANDING",
+            "COMPLIANCE CERTIFICATE",
+            "ICAI",
+            "UDIN",
+        ]
+        if kw in upper
+    )
     bank_hits = sum(
         1
         for kw in [
@@ -194,77 +540,63 @@ def classify_document(
         ]
         if kw in upper
     )
-    comp_hits = sum(
-        1
-        for kw in [
-            "TURNOVER CERTIFICATE",
-            "CHARTERED ACCOUNTANT",
-            "UDYAM",
-            "GOOD STANDING",
-            "COMPLIANCE CERTIFICATE",
-            "ICAI",
-        ]
-        if kw in upper
-    )
+
+    if comp_hits >= 1 and (
+        "TURNOVER" in upper
+        or "NET WORTH" in upper
+        or "CHARTERED ACCOUNTANT" in upper
+        or "UDYAM" in upper
+        or "MSME" in upper
+        or "INCORPORATION" in upper
+        or "SHOP & ESTABLISHMENT" in upper
+        or "SHOP AND ESTABLISHMENT" in upper
+        or "ISO 9001" in upper
+        or "ISO 27001" in upper
+    ):
+        return DocumentClassificationResult(
+            document_type="COMPLIANCE_CERT",
+            readable=True,
+            confidence=0.94,
+            detected_title="Compliance / CA Certificate",
+            summary="Identified compliance / Chartered Accountant / statutory certificate markers.",
+        )
 
     best_score = max(bank_hits, tax_hits, comp_hits)
     if best_score < 2:
-        return (
-            DocumentClassificationResult(
-                document_type="WRONG_DOCUMENT",
-                confidence=0.85,
-                detected_title="Unrecognized Document",
-                summary="Document lacks recognizable tax registration, bank proof, or compliance certificate markers.",
-            ),
-            "pdfplumber-deterministic",
+        return DocumentClassificationResult(
+            document_type="WRONG_DOCUMENT",
+            readable=True,
+            confidence=0.85,
+            detected_title="Unrecognized Document",
+            summary="Document lacks recognizable tax registration, bank proof, or compliance certificate markers.",
         )
 
     if comp_hits >= bank_hits and comp_hits >= tax_hits:
-        return (
-            DocumentClassificationResult(
-                document_type="COMPLIANCE_CERT",
-                confidence=0.93,
-                detected_title="Compliance / CA Certificate",
-                summary="Identified compliance / Chartered Accountant certification markers.",
-            ),
-            "pdfplumber-deterministic",
+        return DocumentClassificationResult(
+            document_type="COMPLIANCE_CERT",
+            readable=True,
+            confidence=0.93,
+            detected_title="Compliance / CA Certificate",
+            summary="Identified compliance / Chartered Accountant certification markers.",
         )
     if bank_hits >= tax_hits:
-        return (
-            DocumentClassificationResult(
-                document_type="BANK_PROOF",
-                confidence=0.94,
-                detected_title="Bank Verification Proof",
-                summary="Identified bank account verification letter / beneficiary banking markers.",
-            ),
-            "pdfplumber-deterministic",
-        )
-    return (
-        DocumentClassificationResult(
-            document_type="TAX_REGISTRATION",
+        return DocumentClassificationResult(
+            document_type="BANK_PROOF",
+            readable=True,
             confidence=0.94,
-            detected_title="Tax Registration Document",
-            summary="Identified tax authority registration certificate markers.",
-        ),
-        "pdfplumber-deterministic",
+            detected_title="Bank Verification Proof",
+            summary="Identified bank account verification letter / beneficiary banking markers.",
+        )
+    return DocumentClassificationResult(
+        document_type="TAX_REGISTRATION",
+        readable=True,
+        confidence=0.94,
+        detected_title="Tax Registration Document",
+        summary="Identified tax authority registration certificate markers.",
     )
 
 
-def extract_tax_document(
-    pdf_bytes: bytes, text: str
-) -> tuple[TaxDocExtraction, str]:
-    prompt = (
-        "Extract structured fields from this tax registration document (GST REG-06, PAN, W-9, HMRC VAT, or foreign tax filing). "
-        "Fields: extracted_legal_name, extracted_dba_name (Trading As / Trade Name if distinct), "
-        "extracted_tax_id (primary tax ID like PAN, VAT, EIN, TRN, ABN), "
-        "extracted_secondary_tax_id (e.g. 15-char Indian GSTIN if separate from PAN), "
-        "extracted_state (state/region jurisdiction), registration_status (ACTIVE/SUSPENDED/EXPIRED/CANCELLED), "
-        "and expiry_date (YYYY-MM-DD if shown). Return strict JSON."
-    )
-    gemini_res = _call_gemini_pdf_schema(pdf_bytes, prompt, TaxDocExtraction)
-    if gemini_res is not None:
-        return gemini_res, GEMINI_MODEL
-
+def extract_tax_fallback(text: str) -> TaxDocExtraction:
     legal_name = _extract_field(
         text, ["Legal Name", "Entity Name", "Registered Legal Name", "Taxpayer Name"]
     )
@@ -294,7 +626,6 @@ def extract_tax_document(
     status = _extract_field(text, ["Registration Status", "Status"]) or "ACTIVE"
     expiry = _extract_field(text, ["Expiry Date", "Valid Till", "Valid Until"])
 
-    # Regex fallbacks for arbitrary uploaded PDFs
     if not secondary_tax:
         m = re.search(r"\b([0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z])\b", text)
         if m:
@@ -316,33 +647,18 @@ def extract_tax_document(
         dm = re.search(r"(\d{4}-\d{2}-\d{2})", expiry)
         expiry = dm.group(1) if dm else expiry
 
-    return (
-        TaxDocExtraction(
-            extracted_legal_name=legal_name,
-            extracted_dba_name=dba_name,
-            extracted_tax_id=primary_tax,
-            extracted_secondary_tax_id=secondary_tax,
-            extracted_state=state,
-            registration_status=status.upper() if status else None,
-            expiry_date=expiry,
-        ),
-        "pdfplumber-deterministic",
+    return TaxDocExtraction(
+        extracted_legal_name=legal_name,
+        extracted_dba_name=dba_name,
+        extracted_tax_id=primary_tax,
+        extracted_secondary_tax_id=secondary_tax,
+        extracted_state=state,
+        registration_status=status.upper() if status else None,
+        expiry_date=expiry,
     )
 
 
-def extract_bank_document(
-    pdf_bytes: bytes, text: str
-) -> tuple[BankDocExtraction, str]:
-    prompt = (
-        "Extract structured banking fields from this bank verification letter or cancelled cheque. "
-        "Fields: extracted_account_holder, extracted_account_number, extracted_routing_code "
-        "(IFSC / ABA / Sort Code / IBAN / SWIFT / BSB), extracted_account_type "
-        "('Current / Commercial' or 'Savings / Personal'), and name_printed_on_proof (boolean). Return strict JSON."
-    )
-    gemini_res = _call_gemini_pdf_schema(pdf_bytes, prompt, BankDocExtraction)
-    if gemini_res is not None:
-        return gemini_res, GEMINI_MODEL
-
+def extract_bank_fallback(text: str) -> BankDocExtraction:
     holder = _extract_field(
         text,
         ["Account Holder Name", "Beneficiary Name", "Account Title", "Account Holder"],
@@ -390,46 +706,33 @@ def extract_bank_document(
     if printed_raw:
         name_printed = printed_raw.strip().lower() in {"yes", "true", "verified", "1"}
 
-    return (
-        BankDocExtraction(
-            extracted_account_holder=holder,
-            extracted_account_number=acct_num,
-            extracted_routing_code=routing,
-            extracted_account_type=acct_type,
-            name_printed_on_proof=name_printed,
-        ),
-        "pdfplumber-deterministic",
+    return BankDocExtraction(
+        extracted_account_holder=holder,
+        extracted_account_number=acct_num,
+        extracted_routing_code=routing,
+        extracted_account_type=acct_type,
+        name_printed_on_proof=name_printed,
     )
 
 
-def extract_compliance_document(
-    pdf_bytes: bytes, text: str
-) -> tuple[ComplianceDocExtraction, str]:
-    prompt = (
-        "Extract structured fields from this vendor compliance certificate (CA Turnover, MSME Udyam, or Good Standing Certificate). "
-        "Fields: cert_type, cert_expiry_date (YYYY-MM-DD), cert_entity_name, cert_status (ACTIVE/EXPIRED/SUSPENDED). Return strict JSON."
-    )
-    gemini_res = _call_gemini_pdf_schema(pdf_bytes, prompt, ComplianceDocExtraction)
-    if gemini_res is not None:
-        return gemini_res, GEMINI_MODEL
-
+def extract_compliance_fallback(text: str) -> ComplianceDocExtraction:
     cert_type = _extract_field(text, ["Certificate Type", "Document Title"]) or "Compliance Certificate"
     entity_name = _extract_field(text, ["Entity Name", "Legal Name", "Company Name"])
-    expiry = _extract_field(text, ["Expiry Date", "Valid Till", "Valid Until"])
+    expiry = _extract_field(text, ["Expiry Date", "Valid Till", "Valid Until", "Valid Up To"])
     status = _extract_field(text, ["Compliance Status", "Certificate Status", "Status"]) or "ACTIVE"
 
     if expiry:
         dm = re.search(r"(\d{4}-\d{2}-\d{2})", expiry)
         expiry = dm.group(1) if dm else expiry
 
-    return (
+    return _sync_compliance_expiry(
         ComplianceDocExtraction(
             cert_type=cert_type,
+            expiry_date=expiry,
             cert_expiry_date=expiry,
             cert_entity_name=entity_name,
             cert_status=status.upper() if status else None,
-        ),
-        "pdfplumber-deterministic",
+        )
     )
 
 
@@ -478,8 +781,12 @@ def evaluate_foreign_tax_policy(
                     ForeignTaxPolicyResult.model_validate_json(response.text),
                     f"{GEMINI_MODEL}-policy",
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.exception(
+                "Gemini foreign tax policy evaluator failed (country=%s): %s",
+                code,
+                exc,
+            )
 
     # Deterministic fallback policy registry for common cross-border jurisdictions
     registry = {

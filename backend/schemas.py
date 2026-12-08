@@ -4,16 +4,19 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
 
-# --- Gemini Strict Response Schemas ---
+# --- Gemini Strict Response Schemas (flat, strictly typed, no untyped dicts/unions) ---
 
 
 class DocumentClassificationResult(BaseModel):
     document_type: Literal[
         "TAX_REGISTRATION", "BANK_PROOF", "COMPLIANCE_CERT", "WRONG_DOCUMENT"
     ]
-    confidence: float = Field(ge=0.0, le=1.0)
+    readable: bool = True
+    confidence: float = 0.95
     detected_title: Optional[str] = None
-    summary: str
+    summary: str = ""
+    scan_quality_issue: bool = False
+    scan_issue_details: Optional[str] = None
 
 
 class TaxDocExtraction(BaseModel):
@@ -23,7 +26,7 @@ class TaxDocExtraction(BaseModel):
     extracted_secondary_tax_id: Optional[str] = None
     extracted_state: Optional[str] = None
     registration_status: Optional[str] = None
-    expiry_date: Optional[str] = None  # YYYY-MM-DD
+    expiry_date: Optional[str] = None
 
 
 class BankDocExtraction(BaseModel):
@@ -36,9 +39,21 @@ class BankDocExtraction(BaseModel):
 
 class ComplianceDocExtraction(BaseModel):
     cert_type: Optional[str] = None
-    cert_expiry_date: Optional[str] = None  # YYYY-MM-DD
+    expiry_date: Optional[str] = None
+    cert_expiry_date: Optional[str] = None
     cert_entity_name: Optional[str] = None
     cert_status: Optional[str] = None
+
+
+class ExtractionResult(BaseModel):
+    """Unified, strictly-typed Gemini response_schema for packet classification + extraction."""
+
+    tax_classification: Optional[DocumentClassificationResult] = None
+    bank_classification: Optional[DocumentClassificationResult] = None
+    compliance_classification: Optional[DocumentClassificationResult] = None
+    tax_doc: Optional[TaxDocExtraction] = None
+    bank_doc: Optional[BankDocExtraction] = None
+    compliance_doc: Optional[ComplianceDocExtraction] = None
 
 
 class ForeignTaxPolicyResult(BaseModel):
@@ -79,14 +94,19 @@ class UploadedDocInfo(BaseModel):
     confidence: float = 0.0
     detected_title: Optional[str] = None
     summary: str = ""
-    engine: str = "pdfplumber-deterministic"
+    engine: str = "pdfplumber+gemini"
+    is_digital: bool = True
+    scan_quality_issue: bool = False
+    scan_issue_details: Optional[str] = None
 
 
 class ExtractedBundle(BaseModel):
     tax_doc: Optional[TaxDocExtraction] = None
     bank_doc: Optional[BankDocExtraction] = None
     compliance_doc: Optional[ComplianceDocExtraction] = None
-    engine_used: str = "pdfplumber-deterministic"
+    engine_used: str = "pdfplumber+gemini"
+    route: Optional[str] = None
+    fallback_reason: Optional[str] = None
 
 
 class RuleCheckResult(BaseModel):

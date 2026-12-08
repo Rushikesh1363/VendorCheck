@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import difflib
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Optional
 
 from backend import database
@@ -14,8 +15,7 @@ from backend.schemas import (
     VendorFormInput,
 )
 
-# Current compliance reference date (matches system date 2026-11-23)
-REFERENCE_DATE = date(2026, 11, 23)
+GSTIN_REGEX = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")
 
 INDIAN_STATE_CODES: dict[str, str] = {
     "01": "Jammu and Kashmir",
@@ -119,16 +119,70 @@ def normalize_entity_name(name: Optional[str]) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def _strip_corporate_suffixes(norm_name: str) -> str:
+    if not norm_name:
+        return ""
+    s = re.sub(
+        r"\b(?:pvt\s+ltd|ltd|llp|llc|inc|corp|co|gmbh|plc)\b",
+        " ",
+        norm_name,
+    )
+    return re.sub(r"\s+", " ", s).strip() or norm_name
+
+
+def _levenshtein(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, start=1):
+        curr = [i]
+        for j, cb in enumerate(b, start=1):
+            cost = 0 if ca == cb else 1
+            curr.append(min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost))
+        prev = curr
+    return prev[-1]
+
+
+def _name_mismatch_metrics(name_a_norm: str, name_b_norm: str) -> tuple[int, float]:
+    """
+    Returns (edit_distance, mismatch_ratio in [0.0, 1.0]) comparing normalized names
+    and their suffix-stripped core business names.
+    """
+    if not name_a_norm or not name_b_norm:
+        return 999, 1.0
+    if name_a_norm == name_b_norm:
+        return 0, 0.0
+
+    core_a = _strip_corporate_suffixes(name_a_norm)
+    core_b = _strip_corporate_suffixes(name_b_norm)
+    edit_dist = min(_levenshtein(name_a_norm, name_b_norm), _levenshtein(core_a, core_b))
+    ratio_full = difflib.SequenceMatcher(None, name_a_norm, name_b_norm).ratio()
+    ratio_core = difflib.SequenceMatcher(None, core_a, core_b).ratio()
+    # Use core similarity for substantial-mismatch detection so shared "Pvt Ltd" doesn't mask fraud
+    mismatch_ratio = 1.0 - min(ratio_full, ratio_core)
+    return edit_dist, mismatch_ratio
+
+
 def _parse_iso_date(val: Optional[str]) -> Optional[date]:
     if not val:
         return None
-    m = re.search(r"(\d{4}-\d{2}-\d{2})", val.strip())
-    if not m:
-        return None
-    try:
-        return datetime.strptime(m.group(1), "%Y-%m-%d").date()
-    except ValueError:
-        return None
+    raw = val.strip()
+    m = re.search(r"(\d{4}-\d{2}-\d{2})", raw)
+    if m:
+        try:
+            return datetime.strptime(m.group(1), "%Y-%m-%d").date()
+        except ValueError:
+            pass
+    for fmt in ("%d-%m-%Y", "%d/%m/%Y", "%d %B %Y", "%d %b %Y", "%B %d, %Y", "%b %d, %Y"):
+        try:
+            return datetime.strptime(raw, fmt).date()
+        except ValueError:
+            continue
+    return None
 
 
 def run_deterministic_rules(
@@ -323,6 +377,35 @@ def run_deterministic_rules(
                     message=f"Verified optional compliance attachment '{comp_info.filename}'.",
                 )
             )
+
+    # Scan readability check (cropped/smudged digits flagged by Gemini multimodal/text inspection)
+    scan_issues = [d for d in documents if d.scan_quality_issue]
+    if scan_issues:
+        issue_summaries = []
+        for d in scan_issues:
+            slot_label = d.slot.replace("_document", "").title()
+            detail = d.scan_issue_details or "critical digits or text appear cropped, smudged, or illegible"
+            issue_summaries.append(f"{slot_label} ({d.filename}): {detail}")
+        checks.append(
+            RuleCheckResult(
+                rule_id="R1_SCAN_READABILITY",
+                rule_group="Rule 1 · Completeness & Document Type",
+                rule_name="Document Scan Legibility & Completeness",
+                status="FAIL",
+                severity="OPERATIONAL",
+                expected="Clear, uncropped, fully legible documents with all digits visible",
+                found=" | ".join(issue_summaries),
+                message=(
+                    "One or more scanned documents contain cropped, smudged, or illegible fields: "
+                    + "; ".join(issue_summaries)
+                    + "."
+                ),
+                remediation_hint=(
+                    "Please re-upload a clear, uncropped, high-resolution scan or original digital PDF "
+                    "ensuring all tax IDs, account numbers, routing codes, and entity names are completely legible."
+                ),
+            )
+        )
 
     # =========================================================================
     # RULE 2: JURISDICTION TAX FORMAT & STATE ROUTING
@@ -665,15 +748,31 @@ def run_deterministic_rules(
         )
 
     # 2D. Form Tax ID vs Extracted Tax Document Cross-Check
+    tax_doc_crossmatch_ok = False
     if tax_ext and tax_info and tax_info.classification == "TAX_REGISTRATION":
         doc_tax = (tax_ext.extracted_tax_id or "").strip().upper()
         doc_sec = (tax_ext.extracted_secondary_tax_id or "").strip().upper()
+
+        # Auto-derive Indian PAN from verified 15-char GSTIN on GST-only uploads
+        if country == "IN":
+            if not doc_sec and GSTIN_REGEX.match(doc_tax):
+                doc_sec = doc_tax
+                tax_ext.extracted_secondary_tax_id = doc_sec
+                doc_tax = ""
+                tax_ext.extracted_tax_id = None
+
+            if not doc_tax and GSTIN_REGEX.match(doc_sec):
+                derived_pan = doc_sec[2:12]
+                doc_tax = derived_pan
+                tax_ext.extracted_tax_id = derived_pan
+                audit_notes.append("Derived PAN from verified GSTIN (chars 3–12)")
 
         primary_match = bool(doc_tax) and (doc_tax == tax_id)
         secondary_match = (not sec_tax) or (not doc_sec) or (doc_sec == sec_tax)
 
         sec_label = "GSTIN" if country == "IN" else "State/Indirect Tax ID"
         if primary_match and secondary_match:
+            tax_doc_crossmatch_ok = True
             checks.append(
                 RuleCheckResult(
                     rule_id="R2_TAX_DOC_CROSSMATCH",
@@ -707,19 +806,56 @@ def run_deterministic_rules(
     # =========================================================================
     form_legal_norm = normalize_entity_name(form.legal_entity_name)
     form_dba_norm = normalize_entity_name(form.dba_trade_name)
+    form_holder_norm = normalize_entity_name(form.bank_account_holder)
     tax_legal_norm = normalize_entity_name(tax_ext.extracted_legal_name if tax_ext else "")
     tax_dba_norm = normalize_entity_name(tax_ext.extracted_dba_name if tax_ext else "")
+
+    # Pre-check bank account & routing coordinates so we know if statutory IDs match 100%
+    bank_coords_match_ok = False
+    bank_coords_evaluated = False
+    if bank_doc_valid_type and bank_ext:
+        form_acct_norm = database.normalize_account_number(form.account_number)
+        doc_acct_norm = database.normalize_account_number(
+            bank_ext.extracted_account_number or ""
+        )
+        form_routing_norm = database.normalize_account_number(routing)
+        doc_routing_norm = database.normalize_account_number(
+            bank_ext.extracted_routing_code or ""
+        )
+        if doc_acct_norm or doc_routing_norm:
+            bank_coords_evaluated = True
+            acct_matches = (not doc_acct_norm) or (doc_acct_norm == form_acct_norm)
+            routing_matches = (not doc_routing_norm) or (
+                doc_routing_norm == form_routing_norm
+            )
+            bank_coords_match_ok = acct_matches and routing_matches
+
+    statutory_ids_match_100 = (
+        tax_doc_crossmatch_ok
+        and (bank_coords_match_ok or not bank_coords_evaluated)
+        and not any(
+            c.status == "FAIL" and c.rule_id.startswith("R2_")
+            for c in checks
+        )
+    )
 
     # Build authoritative entity identity set grounded in the official Tax Certificate
     authorized_names_norm: set[str] = {n for n in [form_legal_norm] if n}
     dba_bridge_verified = False
     dba_bridge_detail = ""
+    form_tax_typo_dist = 0
 
     if tax_ext and tax_info and tax_info.classification == "TAX_REGISTRATION":
         # Check if Tax Certificate officially links Legal Name <-> Trading As / DBA Name
         if tax_legal_norm and tax_dba_norm and tax_legal_norm != tax_dba_norm:
-            if form_legal_norm in {tax_legal_norm, tax_dba_norm} or (
-                form_dba_norm and form_dba_norm in {tax_legal_norm, tax_dba_norm}
+            d_legal, _ = _name_mismatch_metrics(form_legal_norm, tax_legal_norm)
+            d_dba, _ = _name_mismatch_metrics(form_legal_norm, tax_dba_norm)
+            d_form_dba_legal, _ = _name_mismatch_metrics(form_dba_norm, tax_legal_norm)
+            d_form_dba_dba, _ = _name_mismatch_metrics(form_dba_norm, tax_dba_norm)
+            if (
+                form_legal_norm in {tax_legal_norm, tax_dba_norm}
+                or (form_dba_norm and form_dba_norm in {tax_legal_norm, tax_dba_norm})
+                or min(d_legal, d_dba, d_form_dba_legal, d_form_dba_dba) <= 2
             ):
                 authorized_names_norm.add(tax_legal_norm)
                 authorized_names_norm.add(tax_dba_norm)
@@ -727,16 +863,73 @@ def run_deterministic_rules(
                 dba_bridge_detail = (
                     f"'{tax_ext.extracted_legal_name}' trading as '{tax_ext.extracted_dba_name}'"
                 )
-        elif tax_legal_norm and tax_legal_norm == form_legal_norm:
-            authorized_names_norm.add(tax_legal_norm)
-            if tax_dba_norm:
-                authorized_names_norm.add(tax_dba_norm)
+        elif tax_legal_norm:
+            d_tax, r_tax = _name_mismatch_metrics(form_legal_norm, tax_legal_norm)
+            if d_tax == 0:
+                authorized_names_norm.add(tax_legal_norm)
+                if tax_dba_norm:
+                    authorized_names_norm.add(tax_dba_norm)
+            elif d_tax <= 2 and r_tax < 0.30 and statutory_ids_match_100:
+                form_tax_typo_dist = d_tax
+                authorized_names_norm.add(tax_legal_norm)
+                if tax_dba_norm:
+                    authorized_names_norm.add(tax_dba_norm)
 
     if bank_doc_valid_type and bank_ext:
         doc_holder = bank_ext.extracted_account_holder or ""
         doc_holder_norm = normalize_entity_name(doc_holder)
+        bank_scan_issue = bool(bank_info and bank_info.scan_quality_issue)
 
-        if doc_holder_norm and doc_holder_norm == form_legal_norm:
+        # Also evaluate mismatch between form bank_account_holder and legal_entity_name / dba_trade_name
+        form_holder_targets = {n for n in [form_legal_norm, form_dba_norm] if n} | authorized_names_norm
+        form_holder_best_dist, form_holder_best_ratio = min(
+            (_name_mismatch_metrics(form_holder_norm, t) for t in form_holder_targets),
+            key=lambda x: (x[1], x[0]),
+            default=(0, 0.0),
+        ) if form_holder_norm else (0, 0.0)
+
+        doc_holder_best_dist, doc_holder_best_ratio = min(
+            (_name_mismatch_metrics(doc_holder_norm, t) for t in authorized_names_norm),
+            key=lambda x: (x[1], x[0]),
+            default=(999, 1.0),
+        ) if doc_holder_norm else (999, 1.0)
+
+        if bank_scan_issue and not doc_holder_norm:
+            checks.append(
+                RuleCheckResult(
+                    rule_id="R3_BENEFICIARY_MATCH",
+                    rule_group="Rule 3 · Entity & Bank Fraud Controls",
+                    rule_name="Bank Beneficiary Cross-Match",
+                    status="WARN",
+                    severity="OPERATIONAL",
+                    expected=form.legal_entity_name,
+                    found="Unreadable on scanned bank proof — re-upload requested",
+                    message="Beneficiary name could not be reliably read due to scan legibility issues on the bank document.",
+                )
+            )
+        elif form_holder_norm and form_holder_best_ratio >= 0.30 and not dba_bridge_verified:
+            checks.append(
+                RuleCheckResult(
+                    rule_id="R3_CRITICAL_FRAUD_MISMATCH",
+                    rule_group="Rule 3 · Entity & Bank Fraud Controls",
+                    rule_name="Bank Beneficiary Anti-Diversion Check",
+                    status="FAIL",
+                    severity="CRITICAL",
+                    expected=f"{form.legal_entity_name}"
+                    + (f" / DBA: {form.dba_trade_name}" if form.dba_trade_name else ""),
+                    found=f"Form Bank Holder: {form.bank_account_holder} (~{round(form_holder_best_ratio * 100)}% mismatch)",
+                    message=(
+                        f"CRITICAL_FRAUD_MISMATCH: Submitted bank account holder '{form.bank_account_holder}' "
+                        f"shows a substantial ({round(form_holder_best_ratio * 100)}%) mismatch against "
+                        f"applicant '{form.legal_entity_name}' with no verified DBA/Trade Name linkage."
+                    ),
+                    remediation_hint=(
+                        "Third-party bank beneficiary accounts are strictly prohibited. "
+                        "Provide a corporate bank account held directly by the registered legal entity."
+                    ),
+                )
+            )
+        elif doc_holder_norm and doc_holder_norm == form_legal_norm:
             suffix_note = (
                 " (normalized corporate suffix match)"
                 if doc_holder.strip().lower() != form.legal_entity_name.strip().lower()
@@ -754,6 +947,12 @@ def run_deterministic_rules(
                     message=f"Bank proof beneficiary '{doc_holder}' matches legal entity '{form.legal_entity_name}'{suffix_note}.",
                 )
             )
+            if form_tax_typo_dist > 0 and tax_ext and tax_ext.extracted_legal_name:
+                audit_notes.append(
+                    f"Minor Form Name Typo Auto-Approved: Form legal name '{form.legal_entity_name}' differs by "
+                    f"{form_tax_typo_dist} character(s) from tax certificate '{tax_ext.extracted_legal_name}', "
+                    f"while statutory tax and bank IDs match 100%."
+                )
         elif doc_holder_norm and doc_holder_norm in authorized_names_norm and dba_bridge_verified:
             checks.append(
                 RuleCheckResult(
@@ -774,7 +973,35 @@ def run_deterministic_rules(
                 f"DBA Entity Resolution: Approved via verified official Trade Name linkage on Tax Certificate "
                 f"({dba_bridge_detail}). Bank beneficiary '{doc_holder}' confirmed."
             )
-        else:
+        elif (
+            doc_holder_norm
+            and doc_holder_best_dist <= 2
+            and doc_holder_best_ratio < 0.30
+            and statutory_ids_match_100
+        ):
+            form_vs_doc_dist, _ = _name_mismatch_metrics(form_legal_norm, doc_holder_norm)
+            effective_typo_dist = form_vs_doc_dist if form_vs_doc_dist > 0 else max(doc_holder_best_dist, form_tax_typo_dist)
+            checks.append(
+                RuleCheckResult(
+                    rule_id="R3_BENEFICIARY_MATCH",
+                    rule_group="Rule 3 · Entity & Bank Fraud Controls",
+                    rule_name="Bank Beneficiary vs. Legal Entity Cross-Match",
+                    status="PASS",
+                    severity="INFO",
+                    expected=form.legal_entity_name,
+                    found=f"{doc_holder} (1–2 char typo tolerated; statutory IDs 100% match)",
+                    message=(
+                        f"Bank beneficiary '{doc_holder}' matches '{form.legal_entity_name}' within a minor "
+                        f"{effective_typo_dist}-character typo tolerance with 100% statutory ID verification."
+                    ),
+                )
+            )
+            audit_notes.append(
+                f"Minor Name Typo Auto-Approved: Form entity '{form.legal_entity_name}' vs. verified beneficiary "
+                f"'{doc_holder}' (edit distance: {effective_typo_dist}; statutory tax and bank IDs match 100%)."
+            )
+        elif (not doc_holder_norm) or doc_holder_best_ratio >= 0.30:
+            pct_str = f" (~{round(doc_holder_best_ratio * 100)}% mismatch)" if doc_holder_norm else ""
             checks.append(
                 RuleCheckResult(
                     rule_id="R3_CRITICAL_FRAUD_MISMATCH",
@@ -784,11 +1011,11 @@ def run_deterministic_rules(
                     severity="CRITICAL",
                     expected=f"{form.legal_entity_name}"
                     + (f" / DBA: {form.dba_trade_name}" if form.dba_trade_name else ""),
-                    found=doc_holder or "(No account holder name found on bank proof)",
+                    found=(doc_holder + pct_str) if doc_holder else "(No account holder name found on bank proof)",
                     message=(
                         f"CRITICAL_FRAUD_MISMATCH: Bank verification letter names beneficiary "
-                        f"'{doc_holder or 'UNKNOWN'}', which does not match applicant '{form.legal_entity_name}' "
-                        f"nor any verified DBA/Trade Name on the official Tax Certificate."
+                        f"'{doc_holder or 'UNKNOWN'}'{pct_str}, which does not match applicant "
+                        f"'{form.legal_entity_name}' nor any verified DBA/Trade Name on the official Tax Certificate."
                     ),
                     remediation_hint=(
                         "Third-party bank beneficiary accounts are strictly prohibited. "
@@ -797,25 +1024,30 @@ def run_deterministic_rules(
                     ),
                 )
             )
-
-        # Bank Account Number & Routing Code cross-match (Form vs Bank Proof)
-        # Only runs when a valid Bank Proof was uploaded and extracted account/routing is non-empty
-        form_acct_norm = database.normalize_account_number(form.account_number)
-        doc_acct_norm = database.normalize_account_number(
-            bank_ext.extracted_account_number or ""
-        )
-        form_routing_norm = database.normalize_account_number(routing)
-        doc_routing_norm = database.normalize_account_number(
-            bank_ext.extracted_routing_code or ""
-        )
-
-        if doc_acct_norm or doc_routing_norm:
-            acct_matches = (not doc_acct_norm) or (doc_acct_norm == form_acct_norm)
-            routing_matches = (not doc_routing_norm) or (
-                doc_routing_norm == form_routing_norm
+        else:
+            checks.append(
+                RuleCheckResult(
+                    rule_id="R3_BENEFICIARY_MATCH",
+                    rule_group="Rule 3 · Entity & Bank Fraud Controls",
+                    rule_name="Bank Beneficiary vs. Legal Entity Cross-Match",
+                    status="FAIL",
+                    severity="OPERATIONAL",
+                    expected=form.legal_entity_name,
+                    found=f"{doc_holder} (~{round(doc_holder_best_ratio * 100)}% variance)",
+                    message=(
+                        f"Bank proof beneficiary '{doc_holder}' differs from '{form.legal_entity_name}' "
+                        f"beyond the 1–2 character typo threshold (edit distance: {doc_holder_best_dist})."
+                    ),
+                    remediation_hint=(
+                        "Confirm the exact registered legal entity name or submit a bank verification letter "
+                        "matching the exact spelling on your tax registration certificate."
+                    ),
+                )
             )
 
-            if acct_matches and routing_matches:
+        # Bank Account Number & Routing Code cross-match (Form vs Bank Proof)
+        if bank_coords_evaluated:
+            if bank_coords_match_ok:
                 checks.append(
                     RuleCheckResult(
                         rule_id="R3_BANK_COORDS_MATCH",
@@ -884,9 +1116,13 @@ def run_deterministic_rules(
         )
 
     # =========================================================================
-    # RULE 4: DOCUMENT VALIDITY & EXPIRY (Ref Date: 2026-11-23)
+    # RULE 4: DOCUMENT VALIDITY & EXPIRY (Dynamic UTC Date)
     # =========================================================================
-    validity_issues: list[str] = []
+    today_date = datetime.now(timezone.utc).date()
+    today_iso = today_date.isoformat()
+
+    tax_validity_issues: list[str] = []
+    optional_comp_issues: list[str] = []
     validity_found_parts: list[str] = []
 
     if tax_ext and tax_info and tax_info.classification == "TAX_REGISTRATION":
@@ -896,28 +1132,36 @@ def run_deterministic_rules(
             f"Tax Cert: {t_status}" + (f" (exp {tax_ext.expiry_date})" if tax_ext.expiry_date else "")
         )
         if t_status in {"SUSPENDED", "EXPIRED", "CANCELLED", "INACTIVE"}:
-            validity_issues.append(f"Tax registration status is '{t_status}'")
-        if t_exp and t_exp < REFERENCE_DATE:
-            validity_issues.append(
-                f"Tax registration expired on {t_exp.isoformat()} (prior to {REFERENCE_DATE.isoformat()})"
+            tax_validity_issues.append(f"Tax registration status is '{t_status}'")
+        if t_exp and t_exp < today_date:
+            tax_validity_issues.append(
+                f"Tax registration expired on {t_exp.isoformat()} (prior to {today_iso})"
             )
 
     if comp_ext and comp_info and comp_info.classification == "COMPLIANCE_CERT":
         c_status = (comp_ext.cert_status or "ACTIVE").upper()
-        c_exp = _parse_iso_date(comp_ext.cert_expiry_date)
+        raw_c_exp = comp_ext.expiry_date or comp_ext.cert_expiry_date
+        c_exp = _parse_iso_date(raw_c_exp)
         c_label = comp_ext.cert_type or "Compliance Certificate"
         validity_found_parts.append(
             f"{c_label}: {c_status}"
-            + (f" (exp {comp_ext.cert_expiry_date})" if comp_ext.cert_expiry_date else "")
+            + (f" (exp {raw_c_exp})" if raw_c_exp else "")
         )
         if c_status in {"SUSPENDED", "EXPIRED", "CANCELLED", "REVOKED"}:
-            validity_issues.append(f"{c_label} status is '{c_status}'")
-        if c_exp and c_exp < REFERENCE_DATE:
-            validity_issues.append(
-                f"{c_label} expired on {c_exp.isoformat()} (current audit date: {REFERENCE_DATE.isoformat()})"
+            optional_comp_issues.append(f"{c_label} status is '{c_status}'")
+        if c_exp and c_exp < today_date:
+            optional_comp_issues.append(
+                f"{c_label} expired on {c_exp.isoformat()} (current audit date: {today_iso})"
             )
 
-    if validity_issues:
+    # Check if any mandatory Tax or Bank rules already failed
+    has_mandatory_tax_or_bank_failure = any(
+        c.status == "FAIL" and c.rule_id != "R1_COMPLIANCE_DOC_TYPE"
+        for c in checks
+    )
+
+    if tax_validity_issues:
+        all_issues = tax_validity_issues + optional_comp_issues
         checks.append(
             RuleCheckResult(
                 rule_id="R4_DOCUMENT_VALIDITY",
@@ -925,15 +1169,54 @@ def run_deterministic_rules(
                 rule_name="Registration & Certificate Expiry Check",
                 status="FAIL",
                 severity="OPERATIONAL",
-                expected=f"Status ACTIVE and expiry date >= {REFERENCE_DATE.isoformat()}",
+                expected=f"Status ACTIVE and expiry date >= {today_iso}",
                 found=" | ".join(validity_found_parts) or "Expired / Inactive",
-                message="; ".join(validity_issues) + ".",
+                message="; ".join(all_issues) + ".",
                 remediation_hint=(
-                    "Upload a renewed, currently valid certificate (e.g., renewed FY 2026-27 CA Turnover / "
-                    f"Compliance Certificate or active Tax Registration valid beyond {REFERENCE_DATE.isoformat()})."
+                    "Upload a renewed, currently valid Tax Registration Certificate "
+                    f"(valid beyond {today_iso})."
                 ),
             )
         )
+    elif optional_comp_issues:
+        if not has_mandatory_tax_or_bank_failure:
+            # Optional compliance certificate expired while all mandatory Tax and Bank rules passed -> APPROVED + audit note
+            checks.append(
+                RuleCheckResult(
+                    rule_id="R4_DOCUMENT_VALIDITY",
+                    rule_group="Rule 4 · Document Validity & Expiry",
+                    rule_name="Registration & Certificate Expiry Check",
+                    status="WARN",
+                    severity="INFO",
+                    expected=f"Mandatory tax active; optional cert >= {today_iso}",
+                    found=" | ".join(validity_found_parts) or "Optional compliance cert expired",
+                    message=(
+                        f"Optional compliance certificate expired ({'; '.join(optional_comp_issues)}), "
+                        "but all mandatory Tax and Bank verification rules passed."
+                    ),
+                )
+            )
+            audit_notes.append(
+                f"Expired Optional Compliance Certificate: {'; '.join(optional_comp_issues)}. "
+                "Approved because all mandatory Tax and Bank checks passed; request a renewed certificate on next review."
+            )
+        else:
+            checks.append(
+                RuleCheckResult(
+                    rule_id="R4_DOCUMENT_VALIDITY",
+                    rule_group="Rule 4 · Document Validity & Expiry",
+                    rule_name="Registration & Certificate Expiry Check",
+                    status="FAIL",
+                    severity="OPERATIONAL",
+                    expected=f"Status ACTIVE and expiry date >= {today_iso}",
+                    found=" | ".join(validity_found_parts) or "Expired / Inactive",
+                    message="; ".join(optional_comp_issues) + ".",
+                    remediation_hint=(
+                        "Upload a renewed, currently valid certificate (e.g., renewed CA Turnover / "
+                        f"Compliance Certificate valid beyond {today_iso})."
+                    ),
+                )
+            )
     else:
         checks.append(
             RuleCheckResult(
@@ -942,9 +1225,9 @@ def run_deterministic_rules(
                 rule_name="Registration & Certificate Expiry Check",
                 status="PASS",
                 severity="INFO",
-                expected=f"Status ACTIVE and expiry date >= {REFERENCE_DATE.isoformat()}",
+                expected=f"Status ACTIVE and expiry date >= {today_iso}",
                 found=" | ".join(validity_found_parts) or "All attached certificates active",
-                message=f"All submitted tax and compliance documents are ACTIVE and valid as of {REFERENCE_DATE.isoformat()}.",
+                message=f"All submitted tax and compliance documents are ACTIVE and valid as of {today_iso}.",
             )
         )
 
@@ -1080,6 +1363,12 @@ def _format_plain_email_bullet(
         return (
             f"The attached compliance document ({c.found}) doesn't appear to be a valid compliance certificate. "
             f"Please send a valid CA Turnover, MSME Udyam, or Good Standing Certificate."
+        )
+
+    if rid == "R1_SCAN_READABILITY":
+        return (
+            f"Part of your scanned documentation is cropped, smudged, or hard to read ({c.found}). "
+            f"Please re-upload a clear, uncropped, high-resolution scan or original digital PDF with all digits and names fully visible."
         )
 
     if rid == "R2_IN_PAN_FORMAT":
@@ -1261,8 +1550,8 @@ def route_decision_and_draft_email(
         decision = "APPROVED"
         if audit_notes:
             executive_summary = (
-                f"Vendor '{form.legal_entity_name}' AUTO-APPROVED with Compliance Audit Note. "
-                f"All {len(checks)} verification checks passed, including verified DBA/Trade Name entity resolution."
+                f"Vendor '{form.legal_entity_name}' AUTO-APPROVED with {len(audit_notes)} Compliance Audit Note(s). "
+                f"All mandatory tax, banking, fraud, and validity verification checks passed."
             )
         else:
             executive_summary = (
